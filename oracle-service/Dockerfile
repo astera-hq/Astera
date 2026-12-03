@@ -1,4 +1,4 @@
-FROM node:20-alpine AS runtime
+FROM node:25-alpine AS runtime
 
 WORKDIR /workspace
 
