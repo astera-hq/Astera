@@ -627,9 +627,15 @@ impl ShareToken {
 
         if lo == 0 {
             // Query timestamp is before all surviving checkpoints.
-            // Return the balance at the oldest surviving checkpoint.
-            let oldest_idx = if is_full { head as usize } else { 0 };
-            checkpoints.get(oldest_idx).unwrap().1
+            if is_full {
+                // Ring has wrapped — entries were evicted. Return the oldest surviving checkpoint.
+                let oldest_idx = head as usize;
+                checkpoints.get(oldest_idx).unwrap().1
+            } else {
+                // Ring has not wrapped — history is complete, so timestamp predates all checkpoints.
+                // Balance was 0 at that time.
+                0
+            }
         } else {
             let actual_idx = if is_full {
                 ((head + lo - 1) % MAX_CHECKPOINTS) as usize
