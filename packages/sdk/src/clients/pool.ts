@@ -98,6 +98,30 @@ function mapFundedInvoice(raw: unknown): FundedInvoice | null {
   };
 }
 
+/** Per-token view of an investor's pool position (#1955). Amounts are base units. */
+export interface InvestorTokenPositionView {
+  token: string;
+  deposited: bigint;
+  availableShares: bigint;
+  deployedShares: bigint;
+  earned: bigint;
+  pendingYield: bigint;
+}
+
+/** One co-funding share held by an investor (#1955). */
+export interface InvestorCoFundingPositionView {
+  invoiceId: bigint;
+  token: string;
+  principalShare: bigint;
+  shareBps: number;
+}
+
+/** Read-only position summary across all tokens (#1955). */
+export interface InvestorPositionSummaryView {
+  deposits: InvestorTokenPositionView[];
+  coFunding: InvestorCoFundingPositionView[];
+}
+
 export class PoolClient extends BaseClient {
   protected override readonly errors = PoolErrors;
 
@@ -642,6 +666,128 @@ export class PoolClient extends BaseClient {
       totalDeployed: BigInt(String(raw.total_deployed)),
       totalPaidOut: BigInt(String(raw.total_paid_out)),
       totalFeeRevenue: BigInt(String(raw.total_fee_revenue)),
+    };
+  }
+
+  /** Withdraw `shares` of available shares for `token` (#1953). */
+  async withdraw(params: {
+    signer: Signer;
+    investor: string;
+    token: string;
+    shares: bigint;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'withdraw',
+      [
+        new Address(params.investor).toScVal(),
+        new Address(params.token).toScVal(),
+        nativeToScVal(params.shares, { type: 'i128' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  /** Claim accrued yield for `token` (#1953). */
+  async claimYield(params: {
+    signer: Signer;
+    investor: string;
+    token: string;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'claim_yield',
+      [
+        new Address(params.investor).toScVal(),
+        new Address(params.token).toScVal(),
+      ],
+      params.onProgress,
+    );
+  }
+
+  /** Withdraw the collateral deposited against `invoiceId` (#1953). */
+  async withdrawCollateral(params: {
+    signer: Signer;
+    depositor: string;
+    invoiceId: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.depositor,
+      'withdraw_collateral',
+      [
+        nativeToScVal(params.invoiceId, { type: 'u64' }),
+        new Address(params.depositor).toScVal(),
+      ],
+      params.onProgress,
+    );
+  }
+
+  /** Change the share count of an existing withdrawal request (#1953). */
+  async adjustWithdrawalRequest(params: {
+    signer: Signer;
+    investor: string;
+    token: string;
+    newShares: bigint;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'adjust_withdrawal_request',
+      [
+        new Address(params.investor).toScVal(),
+        new Address(params.token).toScVal(),
+        nativeToScVal(params.newShares, { type: 'i128' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  /** Simulation-only: yield a deposit of `amount` would earn over `horizonSecs` (#1955). */
+  async estimateDepositYield(params: {
+    token: string;
+    amount: bigint;
+    horizonSecs: bigint | number;
+  }): Promise<bigint> {
+    const sim = await this.simulate('estimate_deposit_yield', [
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.amount, { type: 'i128' }),
+      nativeToScVal(params.horizonSecs, { type: 'u64' }),
+    ]);
+    if (StellarRpc.Api.isSimulationError(sim)) {
+      throw new Error(`Simulation failed: ${sim.error}`);
+    }
+    return BigInt(String(scValToNative(sim.result!.retval)));
+  }
+
+  /** Simulation-only: an investor's positions across tokens and co-funding rounds (#1955). */
+  async getInvestorPositionSummary(investor: string): Promise<InvestorPositionSummaryView> {
+    const sim = await this.simulate('get_investor_position_summary', [
+      new Address(investor).toScVal(),
+    ]);
+    if (StellarRpc.Api.isSimulationError(sim)) {
+      throw new Error(`Simulation failed: ${sim.error}`);
+    }
+    const raw = scValToNative(sim.result!.retval) as Record<string, unknown>;
+    const deposits = (raw.deposits as Record<string, unknown>[]) ?? [];
+    const coFunding = (raw.co_funding as Record<string, unknown>[]) ?? [];
+    return {
+      deposits: deposits.map((d) => ({
+        token: String(d.token),
+        deposited: BigInt(String(d.deposited)),
+        availableShares: BigInt(String(d.available_shares)),
+        deployedShares: BigInt(String(d.deployed_shares)),
+        earned: BigInt(String(d.earned)),
+        pendingYield: BigInt(String(d.pending_yield)),
+      })),
+      coFunding: coFunding.map((c) => ({
+        invoiceId: BigInt(String(c.invoice_id)),
+        token: String(c.token),
+        principalShare: BigInt(String(c.principal_share)),
+        shareBps: Number(c.share_bps),
+      })),
     };
   }
 
