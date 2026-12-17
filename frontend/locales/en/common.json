@@ -1298,7 +1298,7 @@
       "multiplierBps": "Multiplier bps",
       "guidelines": "Guidelines",
       "coverageRatioFloorDesc": "New coverage purchases are rejected once the reserve's coverage ratio would fall below this floor — raising it protects solvency at the cost of rejecting more purchases during high demand.",
-      "minReserveDesc": "Purely informational — it drives the "Healthy"/"Needs top-up" signal shown here, it does not block purchases or claims on its own.",
+      "minReserveDesc": "Purely informational — it drives the \"Healthy\"/\"Needs top-up\" signal shown here, it does not block purchases or claims on its own.",
       "riskTiersDesc": "Resolved by credit-score range; a score outside every configured tier falls back to the default risk multiplier, which should stay conservative (high) since missing data is itself a risk signal."
     },
     "tranches": {
