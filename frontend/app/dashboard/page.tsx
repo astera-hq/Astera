@@ -5,6 +5,8 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import { usePathname, useRouter } from 'next/navigation';
 import { useStore } from '@/lib/store';
+import ProtocolPausedBanner from '@/components/ProtocolPausedBanner';
+import { useProtocolPaused } from '@/hooks/useProtocolPaused';
 import InvoiceCard, { InvoiceCardSkeleton } from '@/components/InvoiceCard';
 import { StatCardSkeleton, Skeleton } from '@/components/Skeleton';
 import CreditScore, { CreditScoreSkeleton } from '@/components/CreditScore';
@@ -394,8 +396,11 @@ function DashboardContent() {
     ? filtered
     : filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 
+  const protocolPaused = useProtocolPaused();
+
   return (
     <div className="min-h-screen pt-24 pb-16 px-4 sm:px-6">
+      <ProtocolPausedBanner paused={protocolPaused} />
       <div className="max-w-6xl mx-auto">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
