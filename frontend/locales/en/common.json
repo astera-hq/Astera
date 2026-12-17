@@ -468,6 +468,15 @@
       "ofTotal": "{pct}% of total"
     },
     "defaults": {
+      "liquidateSection": "Defaulted Invoices Ready to Liquidate",
+      "liquidate": "Liquidate",
+      "liquidating": "Liquidating...",
+      "noDefaulted": "No defaulted invoices awaiting liquidation.",
+      "liquidateModalTitle": "Liquidate Invoice #{id}",
+      "liquidateModalDesc": "This liquidates defaulted Invoice #{id}. Expected write-off: {amount} of principal, recorded against the pool. This action cannot be undone.",
+      "liquidateConfirmLabel": "Liquidate",
+      "liquidateSuccess": "Invoice #{id} has been liquidated.",
+      "liquidateFailed": "Failed to liquidate invoice.",
       "title": "Overdue Invoices",
       "description": "Monitor and manage invoices that have passed their due date without repayment.",
       "actionRequired": "Action Required",
@@ -728,6 +737,7 @@
       "transactionFailed": "Transaction failed."
     },
     "governance": {
+      "voteUnavailable": "Voting is unavailable until voter share balances are loaded.",
       "title": "Governance Proposals",
       "description": "Create, vote on, and execute governance proposals for protocol parameter changes.",
       "createProposal": "Create Proposal",
