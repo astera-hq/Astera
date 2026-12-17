@@ -248,18 +248,65 @@ export class Verifier {
   }
 
   private async verifyDocument(uri: string, expectedHash?: string): Promise<boolean> {
-    // In a real implementation, this would:
-    // 1. Download the document from the URI
-    // 2. Compute its hash
-    // 3. Compare with expectedHash
-    // 4. Return true if match, false if mismatch
-    // 5. Throw if document not found or unreachable
-
     if (!uri) {
       throw new Error('Document URI is empty');
     }
 
-    // Mock: simulate successful verification
-    return true;
+    if (!expectedHash) {
+      throw new Error('Expected hash is required for verification');
+    }
+
+    try {
+      let content: ArrayBuffer;
+
+      if (uri.startsWith('ipfs://')) {
+        const ipfsHash = uri.replace('ipfs://', '');
+        const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${ipfsHash}`;
+        content = await this.fetchDocumentContent(ipfsUrl);
+      } else if (uri.startsWith('ar://')) {
+        const arweaveId = uri.replace('ar://', '');
+        const arUrl = `https://arweave.net/${arweaveId}`;
+        content = await this.fetchDocumentContent(arUrl);
+      } else if (uri.startsWith('https://')) {
+        content = await this.fetchDocumentContent(uri);
+      } else {
+        throw new Error(`Unsupported URI scheme: ${uri}`);
+      }
+
+      const computedHash = await this.computeDocumentHash(content);
+      if (computedHash !== expectedHash) {
+        throw new Error(
+          `Document verification failed: hash mismatch (expected ${expectedHash}, got ${computedHash})`,
+        );
+      }
+
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('hash mismatch')) {
+        throw error;
+      }
+      throw new Error(`Failed to verify document at ${uri}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async fetchDocumentContent(url: string): Promise<ArrayBuffer> {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      }
+      return await response.arrayBuffer();
+    } catch (error) {
+      if (error instanceof TypeError && error.message.includes('fetch')) {
+        throw new Error(`Unreachable URI: ${url}`);
+      }
+      throw error;
+    }
+  }
+
+  private async computeDocumentHash(content: ArrayBuffer): Promise<string> {
+    const hashBuffer = await crypto.subtle.digest('SHA-256', content);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 }
