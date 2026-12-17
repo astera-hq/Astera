@@ -3,6 +3,10 @@ type RateLimitEntry = {
   resetAt: number;
 };
 
+// WARNING: This in-memory store is not shared across server instances.
+// Rate limits are enforced per-process, so with N instances, an attacker can
+// make N times more requests before being rate-limited. For production with
+// multiple instances, integrate a shared store (Redis, Memcached, etc).
 const store = new Map<string, RateLimitEntry>();
 
 const CLEANUP_INTERVAL = 60_000;
@@ -75,6 +79,10 @@ export function getRateLimitHeaders(result: RateLimitResult): Record<string, str
 }
 
 export function getClientIdentifier(request: Request): string {
+  // WARNING: x-forwarded-for is spoofable by any client. This implementation
+  // assumes a trusted reverse proxy. For production, validate x-forwarded-for
+  // against a list of trusted proxy IPs only. If not behind a trusted proxy,
+  // an attacker can spoof any IP to bypass rate limits.
   const forwarded = request.headers.get('x-forwarded-for');
   const ip = forwarded ? forwarded.split(',')[0]!.trim() : 'unknown';
   return `ip:${ip}`;
