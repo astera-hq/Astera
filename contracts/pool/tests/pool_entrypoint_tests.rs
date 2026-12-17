@@ -865,3 +865,94 @@ fn run_migration_rejects_non_admin() {
     assert_eq!(r.unwrap_err().unwrap(), PoolError::Unauthorized);
     assert_eq!(migration_version(&f), 0);
 }
+
+#[test]
+fn pause_policy_test_matrix_for_pool_entrypoints() {
+    let f = setup();
+
+    let caller = Address::generate(&f.env);
+    let new_token = f.env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+
+    f.pool.pause(&f.admin);
+    assert!(f.pool.is_paused());
+
+    // View entrypoints should work while paused
+    assert!(f.pool.get_config().yield_bps >= 0);
+    assert!(f.pool.get_treasury().len() >= 0);
+    assert!(f.pool.get_token_totals(&f.usdc).pool_value >= 0);
+
+    // State-mutating entrypoints should be blocked (repay_invoices_batch was #1891)
+    let result = f.pool.try_deposit(&f.lp, &f.usdc, &1_000, &None);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
+
+    let result = f.pool.try_request_withdrawal(&f.lp, &f.usdc, &1_000);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
+
+    token::StellarAssetClient::new(&f.env, &f.usdc).mint(&f.sme, &100_000);
+    let result = f.pool.try_repay_invoice(&INVOICE_ID, &f.sme, &10_000);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
+
+    let result = f.pool.try_add_token(&f.admin, &new_token, &Address::generate(&f.env));
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
+
+    f.pool.unpause(&f.admin);
+    assert!(!f.pool.is_paused());
+
+    let result = f.pool.try_deposit(&f.lp, &f.usdc, &1_000, &None);
+    assert!(result.is_ok(), "deposit should work after unpause");
+}
+
+#[test]
+fn cross_asset_collateral_seizure_accounting_consistency() {
+    let f = setup();
+
+    let token_admin = Address::generate(&f.env);
+    let collateral_token = f.env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    f.pool.add_token(&f.admin, &collateral_token, &Address::generate(&f.env));
+    f.pool.set_exchange_rate(&f.admin, &collateral_token, &5_000);
+
+    let collateral_amount = 10_000_000i128;
+    token::StellarAssetClient::new(&f.env, &collateral_token).mint(&f.sme, &collateral_amount);
+
+    f.fund();
+
+    f.pool.deposit_collateral(&INVOICE_ID, &f.sme, &collateral_token, &collateral_amount);
+
+    let usdc_totals_before = f.pool.get_token_totals(&f.usdc);
+    let collateral_totals_before = f.pool.get_token_totals(&collateral_token);
+
+    f.invoice.set_defaulted(&true);
+    f.pool.liquidate_invoice(&f.admin, &INVOICE_ID);
+
+    let usdc_totals_after = f.pool.get_token_totals(&f.usdc);
+    let collateral_totals_after = f.pool.get_token_totals(&collateral_token);
+
+    let usdc_loss = usdc_totals_before.pool_value - usdc_totals_after.pool_value;
+    let collateral_recovery = collateral_totals_after.pool_value - collateral_totals_before.pool_value;
+
+    assert!(
+        usdc_loss > 0,
+        "USDC pool should have recorded a loss from default"
+    );
+    assert!(
+        collateral_recovery > 0,
+        "Collateral token pool should have recorded recovery"
+    );
+
+    let total_nav_before = usdc_totals_before.pool_value + collateral_totals_before.pool_value;
+    let total_nav_after = usdc_totals_after.pool_value + collateral_totals_after.pool_value;
+
+    assert!(
+        total_nav_after < total_nav_before,
+        "Total NAV should decrease by the unrecovered portion"
+    );
+
+    let col = f.pool.get_collateral_deposit(&INVOICE_ID).unwrap();
+    assert!(col.settled, "Collateral should be marked as settled");
+    assert_eq!(col.token, collateral_token, "Seized collateral must be in the correct token");
+}

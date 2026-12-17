@@ -569,3 +569,56 @@ fn test_slash_oracle_requires_non_empty_evidence() {
     );
     assert_eq!(result, Err(Ok(OracleRegistryError::InvalidEvidence)));
 }
+
+#[test]
+fn test_regression_oracle_verification_poisoning_rejection() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, stake_token, invoice) = setup(&env, 1_000);
+    let oracles = register_n_equal(&env, &client, &stake_token, 5, 1_000);
+
+    let caller = Address::generate(&env);
+    let correct_hash = String::from_str(&env, "correct_hash");
+    client.open_verification_round(&caller, &7u64, &correct_hash);
+
+    let stranger = Address::generate(&env);
+    let wrong_hash = String::from_str(&env, "poisoned_hash");
+    let result = client.try_open_verification_round(&stranger, &7u64, &wrong_hash);
+    assert_eq!(result, Err(Ok(OracleRegistryError::RoundAlreadyOpen)));
+
+    let round = client.get_verification_round(&7u64).unwrap();
+    assert_eq!(round.oracle_hash, correct_hash, "oracle hash must not be poisoned");
+    assert_eq!(round.status, oracle_registry::RoundStatus::Open);
+
+    client.submit_vote(
+        &oracles.get(0).unwrap(),
+        &7u64,
+        &true,
+        &String::from_str(&env, "honest_vote"),
+    );
+    client.submit_vote(
+        &oracles.get(1).unwrap(),
+        &7u64,
+        &true,
+        &String::from_str(&env, "honest_vote"),
+    );
+    client.submit_vote(
+        &oracles.get(2).unwrap(),
+        &7u64,
+        &true,
+        &String::from_str(&env, "honest_vote"),
+    );
+
+    let round_after_votes = client.get_verification_round(&7u64).unwrap();
+    assert_eq!(
+        round_after_votes.status,
+        oracle_registry::RoundStatus::ConsensusApproved,
+        "honest votes should finalize the round with correct hash"
+    );
+
+    let calls = invoice.calls();
+    assert_eq!(calls.len(), 1);
+    let (_id, approved, _reason, finalized_hash) = calls.get(0).unwrap();
+    assert!(approved);
+    assert_eq!(finalized_hash, correct_hash, "finalized hash must be the correct one");
+}
