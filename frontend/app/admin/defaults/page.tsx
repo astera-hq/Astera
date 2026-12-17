@@ -6,7 +6,7 @@ import toast from 'react-hot-toast';
 import { useStore } from '@/lib/store';
 import { TableRowSkeleton } from '@/components/Skeleton';
 import ConfirmActionModal from '@/components/ConfirmActionModal';
-import { getInvoice, getInvoiceCount, buildMarkDefaultedTx, submitTx } from '@/lib/sdk';
+import { getInvoice, getInvoiceCount, buildMarkDefaultedTx, buildLiquidateInvoiceTx, submitTx } from '@/lib/sdk';
 import { NETWORK, formatUSDC, truncateAddress, formatDate } from '@/lib/stellar';
 import type { Invoice } from '@/lib/types';
 
@@ -16,6 +16,11 @@ export default function AdminDefaultsPage() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<number | null>(null);
+  const [defaulted, setDefaulted] = useState<Invoice[]>([]);
+  const [liquidateModal, setLiquidateModal] = useState<{ isOpen: boolean; invoice: Invoice | null }>({
+    isOpen: false,
+    invoice: null,
+  });
   const [modalState, setModalState] = useState<{
     isOpen: boolean;
     invoice: Invoice | null;
@@ -26,6 +31,7 @@ export default function AdminDefaultsPage() {
     try {
       const count = await getInvoiceCount();
       const all: Invoice[] = [];
+      const defaultedInvoices: Invoice[] = [];
       const now = Math.floor(Date.now() / 1000);
 
       for (let i = 1; i <= count; i++) {
@@ -33,9 +39,12 @@ export default function AdminDefaultsPage() {
         // Overdue criteria: Status is 'Funded' and current time > dueDate
         if (inv.status === 'Funded' && now > inv.dueDate) {
           all.push(inv);
+        } else if (inv.status === 'Defaulted') {
+          defaultedInvoices.push(inv);
         }
       }
       setInvoices(all);
+      setDefaulted(defaultedInvoices);
     } catch (e) {
       toast.error(t('loadFailed'));
       console.error(e);
@@ -75,6 +84,40 @@ export default function AdminDefaultsPage() {
       await loadOverdueInvoices();
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : t('defaultingFailed');
+      toast.error(msg);
+      console.error(e);
+    } finally {
+      setActionLoading(null);
+    }
+  }
+
+  function openLiquidateModal(invoice: Invoice) {
+    setLiquidateModal({ isOpen: true, invoice });
+  }
+
+  async function handleLiquidate() {
+    const invoice = liquidateModal.invoice;
+    if (!invoice || !wallet.address) return;
+
+    setLiquidateModal({ isOpen: false, invoice: null });
+    setActionLoading(invoice.id);
+
+    try {
+      const xdr = await buildLiquidateInvoiceTx(wallet.address, invoice.id);
+
+      const freighter = await import('@stellar/freighter-api');
+      const { signedTxXdr, error: signError } = await freighter.signTransaction(xdr, {
+        networkPassphrase: NETWORK,
+        address: wallet.address,
+      });
+
+      if (signError) throw new Error(signError.message || 'Signing rejected.');
+
+      await submitTx(signedTxXdr);
+      toast.success(t('liquidateSuccess', { id: invoice.id }));
+      await loadOverdueInvoices();
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : t('liquidateFailed');
       toast.error(msg);
       console.error(e);
     } finally {
@@ -173,6 +216,43 @@ export default function AdminDefaultsPage() {
         </div>
       </div>
 
+      <div className="bg-brand-card border border-brand-border rounded-2xl overflow-hidden shadow-sm">
+        <div className="px-6 py-4 bg-brand-dark/30 border-b border-brand-border">
+          <h2 className="text-sm font-bold uppercase tracking-widest text-brand-muted">
+            {t('liquidateSection')}
+          </h2>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <tbody className="divide-y divide-brand-border">
+              {defaulted.length === 0 ? (
+                <tr>
+                  <td className="px-6 py-12 text-center text-brand-muted italic">{t('noDefaulted')}</td>
+                </tr>
+              ) : (
+                defaulted.map((inv) => (
+                  <tr key={inv.id} className="hover:bg-brand-dark/20 transition-colors">
+                    <td className="px-6 py-4 font-mono font-bold text-brand-gold">#{inv.id}</td>
+                    <td className="px-6 py-4 font-mono font-bold text-white whitespace-nowrap">
+                      {formatUSDC(inv.amount)}
+                    </td>
+                    <td className="px-6 py-4 text-right">
+                      <button
+                        onClick={() => openLiquidateModal(inv)}
+                        disabled={actionLoading !== null}
+                        className="px-4 py-2 bg-red-900/30 text-red-500 border border-red-800/30 text-xs font-bold rounded-lg hover:bg-red-900/50 transition-all active:scale-[0.98] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {actionLoading === inv.id ? t('liquidating') : t('liquidate')}
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <div className="p-6 bg-brand-dark border border-brand-border rounded-2xl text-xs text-brand-muted space-y-3">
         <div className="flex items-center gap-2 text-red-400 font-bold uppercase tracking-widest mb-1">
           <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
@@ -199,6 +279,24 @@ export default function AdminDefaultsPage() {
         <p>{t('policyLine3')}</p>
         <p className="text-brand-muted italic mt-2">{t('policyNote')}</p>
       </div>
+
+      {/* Confirmation Modal for Liquidation */}
+      <ConfirmActionModal
+        title={t('liquidateModalTitle', { id: liquidateModal.invoice?.id ?? '' })}
+        description={
+          liquidateModal.invoice
+            ? t('liquidateModalDesc', {
+                id: liquidateModal.invoice.id,
+                amount: formatUSDC(liquidateModal.invoice.amount),
+              })
+            : ''
+        }
+        onConfirm={handleLiquidate}
+        onCancel={() => setLiquidateModal({ isOpen: false, invoice: null })}
+        variant="destructive"
+        isOpen={liquidateModal.isOpen}
+        confirmLabel={t('liquidateConfirmLabel')}
+      />
 
       {/* Confirmation Modal for Mark Default */}
       <ConfirmActionModal
