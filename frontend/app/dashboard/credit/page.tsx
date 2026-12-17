@@ -11,10 +11,14 @@ import {
   listSmeAttestations,
   simulateScoreWithAttestations,
   buildDisputeAttestationTx,
+  buildRequestComplianceReviewTx,
+  getComplianceRecord,
+  type ComplianceRecordUi,
   submitTx,
   getContractErrorMessage,
 } from '@/lib/sdk';
 import { NETWORK } from '@/lib/stellar';
+import ComplianceReviewRequest from '@/components/ComplianceReviewRequest';
 
 const STATUS_STYLES: Record<Attestation['status'], string> = {
   Active: 'bg-green-500/20 text-green-400 border-green-500/30',
@@ -33,6 +37,9 @@ export default function CreditProfilePage() {
   const [disputeTarget, setDisputeTarget] = useState<number | null>(null);
   const [disputeReason, setDisputeReason] = useState('');
 
+  const [complianceRecord, setComplianceRecord] = useState<ComplianceRecordUi | null>(null);
+  const [reviewReason, setReviewReason] = useState('');
+
   const [simWeightBps, setSimWeightBps] = useState('10000');
   const [simScoreContribution, setSimScoreContribution] = useState('700');
   const [simResult, setSimResult] = useState<number | null>(null);
@@ -42,6 +49,7 @@ export default function CreditProfilePage() {
     if (!wallet.address) {
       setScore(null);
       setAttestations([]);
+      setComplianceRecord(null);
       setLoading(false);
       return;
     }
@@ -53,6 +61,9 @@ export default function CreditProfilePage() {
       ]);
       setScore(scoreData);
       setAttestations(attestationData);
+      setComplianceRecord(
+        await getComplianceRecord(parseStellarAddress(wallet.address)).catch(() => null),
+      );
     } catch (e) {
       console.error(e);
       toast.error('Failed to load credit profile.');
@@ -98,6 +109,33 @@ export default function CreditProfilePage() {
       toast.error(e instanceof Error ? e.message : 'Simulation failed.');
     } finally {
       setSimLoading(false);
+    }
+  }
+
+  async function handleRequestReview(e: React.FormEvent) {
+    e.preventDefault();
+    if (!wallet.address) return;
+    if (!reviewReason.trim()) {
+      toast.error('Enter a reason for the review request.');
+      return;
+    }
+    setTxLoading(true);
+    try {
+      const address = parseStellarAddress(wallet.address);
+      const xdr = await buildRequestComplianceReviewTx({
+        caller: address,
+        address,
+        reason: reviewReason.trim(),
+      });
+      await signAndSubmit(xdr);
+      toast.success('Compliance review requested.');
+      setReviewReason('');
+      await load();
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : 'Transaction failed.';
+      toast.error(getContractErrorMessage(message));
+    } finally {
+      setTxLoading(false);
     }
   }
 
@@ -176,6 +214,14 @@ export default function CreditProfilePage() {
           </div>
         </div>
       )}
+
+      <ComplianceReviewRequest
+        status={complianceRecord?.status}
+        reason={reviewReason}
+        onReasonChange={setReviewReason}
+        onSubmit={handleRequestReview}
+        disabled={txLoading}
+      />
 
       {/* Attestations */}
       <div className="space-y-4">
