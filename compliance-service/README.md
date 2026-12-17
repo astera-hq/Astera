@@ -66,6 +66,7 @@ npm test
 | `SCREENING_PROVIDER_API_KEY`     | no              | —                                     | Sent to the provider as `Authorization: Bearer <key>`                                                          |
 | `SCREENING_PROVIDER_TIMEOUT_MS`  | no              | `5000`                                | Hard timeout on upstream provider calls                                                                        |
 | `RESCREEN_CHECK_INTERVAL_MS`     | no              | `3600000` (1h)                        | How often the monitor checks tracked subjects against `get_rescreening_interval` / their record's `expires_at` |
+| `ALLOW_MOCK_SCREENER`            | no              | — (error in production)               | Set to `true` to explicitly allow the demo `MockScreener` in production when `SCREENING_PROVIDER_URL` is unset |
 
 ## Admin authentication
 
