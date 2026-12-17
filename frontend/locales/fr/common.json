@@ -459,6 +459,15 @@
       "ofTotal": "{pct}% du total"
     },
     "defaults": {
+      "liquidateSection": "Factures en défaut prêtes à être liquidées",
+      "liquidate": "Liquider",
+      "liquidating": "Liquidation...",
+      "noDefaulted": "Aucune facture en défaut en attente de liquidation.",
+      "liquidateModalTitle": "Liquider la facture #{id}",
+      "liquidateModalDesc": "Cette action liquide la facture en défaut #{id}. Perte prévue : {amount} de principal, comptabilisée sur le pool. Action irréversible.",
+      "liquidateConfirmLabel": "Liquider",
+      "liquidateSuccess": "La facture #{id} a été liquidée.",
+      "liquidateFailed": "Échec de la liquidation de la facture.",
       "title": "Factures en retard",
       "description": "Surveiller et gérer les factures dont la date d'échéance est dépassée sans remboursement.",
       "actionRequired": "Action requise",
@@ -719,6 +728,7 @@
       "transactionFailed": "Transaction échouée."
     },
     "governance": {
+      "voteUnavailable": "Le vote n'est pas disponible tant que les soldes des électeurs ne sont pas chargés.",
       "title": "Propositions de gouvernance",
       "description": "Créer, voter et exécuter des propositions de gouvernance pour les modifications des paramètres du protocole.",
       "createProposal": "Créer une proposition",
