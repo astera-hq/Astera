@@ -57,6 +57,8 @@ pub struct InvoiceTrancheExposure {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     Pool(Address),
     Investor(Address, Address, TrancheClass),

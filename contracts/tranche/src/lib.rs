@@ -34,6 +34,45 @@ pub struct TrancheContract;
 
 #[contractimpl]
 impl TrancheContract {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     fn non_reentrant_start(env: &Env) {
         if env.storage().instance().has(&DataKey::NonReentrantKey) {
             panic_with_error!(env, TrancheError::ReentrancyDetected);
