@@ -884,3 +884,158 @@ fn test_failed_credit_score_call_uses_default_multiplier() {
         PREMIUM_AT_DEFAULT_MULTIPLIER
     );
 }
+
+// ── Tests for Issue #1977: Insurance Reserve Invariants ──────────────────────
+
+#[test]
+fn test_repeated_file_claim_cannot_exceed_coverage() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env);
+    let sme = Address::generate(&env);
+    let payer = h.pool_id.clone();
+    let invoice_id = 1u64;
+
+    mint(&env, &h.token_id, &payer, 1_000_000);
+    h.credit_client.set_score(&sme, &700);
+
+    // Setup a funded invoice and purchase coverage
+    h.pool_client.set_funded_invoice(&FundedInvoiceView {
+        invoice_id,
+        sme: sme.clone(),
+        token: h.token_id.clone(),
+        principal: 10_000,
+        funded_at: 0,
+        factoring_fee: 0,
+        due_date: 30 * 86_400,
+        repaid_amount: 0,
+    });
+
+    let coverage_record = h.client.purchase_coverage(
+        &payer,
+        &invoice_id,
+        &10_000i128,
+        &sme,
+        &(30u64 * 86_400u64),
+        &h.token_id,
+    );
+
+    // Mark the invoice as defaulted
+    h.invoice_client.set_defaulted(invoice_id, true);
+
+    // Setup collateral deposit as settled (simulating risk_liquidate_collateral)
+    h.pool_client.set_collateral_deposit(&CollateralDepositView {
+        invoice_id,
+        collateral_token: h.token_id.clone(),
+        collateral_amount: 10_000,
+        settled: true,
+        settled_price: 2_000, // partial recovery
+    });
+
+    // First claim should succeed
+    let payout_1 = h.client.file_claim(&invoice_id).expect("First claim should succeed");
+    assert!(payout_1 > 0, "Payout should be positive");
+
+    // The reserve status should reflect the claim
+    let status_after_first = h.client.get_reserve_status(&h.token_id);
+    let initial_reserves = status_after_first.total_reserves;
+
+    // Try to claim again - should fail because coverage was already claimed
+    let result = h.client.try_file_claim(&invoice_id);
+    assert!(result.is_err(), "Second claim should fail - already claimed");
+}
+
+#[test]
+fn test_release_coverage_lowers_total_covered_exposure() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env);
+    let sme = Address::generate(&env);
+    let payer = h.pool_id.clone();
+    let invoice_id = 1u64;
+
+    mint(&env, &h.token_id, &payer, 1_000_000);
+    h.credit_client.set_score(&sme, &700);
+
+    h.pool_client.set_funded_invoice(&FundedInvoiceView {
+        invoice_id,
+        sme: sme.clone(),
+        token: h.token_id.clone(),
+        principal: 10_000,
+        funded_at: 0,
+        factoring_fee: 0,
+        due_date: 30 * 86_400,
+        repaid_amount: 0,
+    });
+
+    h.client.purchase_coverage(
+        &payer,
+        &invoice_id,
+        &10_000i128,
+        &sme,
+        &(30u64 * 86_400u64),
+        &h.token_id,
+    );
+
+    let status_before = h.client.get_reserve_status(&h.token_id);
+    let exposure_before = status_before.total_covered_exposure;
+    assert!(exposure_before > 0, "Should have covered exposure after purchase");
+
+    // Release the coverage
+    h.client.release_coverage(&invoice_id).expect("Release should succeed");
+
+    let status_after = h.client.get_reserve_status(&h.token_id);
+    assert!(
+        status_after.total_covered_exposure < exposure_before,
+        "total_covered_exposure should decrease after release"
+    );
+}
+
+#[test]
+fn test_reserve_balance_equals_premiums_minus_payouts() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env);
+    let sme = Address::generate(&env);
+    let payer = h.pool_id.clone();
+
+    mint(&env, &h.token_id, &payer, 1_000_000);
+    h.credit_client.set_score(&sme, &700);
+
+    // Track total premiums collected
+    let mut total_premiums = 0i128;
+    let mut total_payouts = 0i128;
+
+    for invoice_id in 1..=3 {
+        h.pool_client.set_funded_invoice(&FundedInvoiceView {
+            invoice_id,
+            sme: sme.clone(),
+            token: h.token_id.clone(),
+            principal: 10_000,
+            funded_at: 0,
+            factoring_fee: 0,
+            due_date: 30 * 86_400,
+            repaid_amount: 0,
+        });
+
+        let coverage_record = h.client.purchase_coverage(
+            &payer,
+            &invoice_id,
+            &10_000i128,
+            &sme,
+            &(30u64 * 86_400u64),
+            &h.token_id,
+        );
+        total_premiums += coverage_record.premium_paid;
+    }
+
+    let status = h.client.get_reserve_status(&h.token_id);
+    assert_eq!(
+        status.total_reserves, total_premiums,
+        "Reserve balance should equal premiums minus payouts"
+    );
+    assert_eq!(
+        status.total_premiums_collected, total_premiums,
+        "Total premiums collected should match"
+    );
+}

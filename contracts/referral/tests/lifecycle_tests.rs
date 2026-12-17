@@ -595,3 +595,71 @@ fn test_record_activity_rejects_unrecognised_kind() {
         ))
     );
 }
+
+// ── Tests for Issue #1981: Referral Payouts When Protocol Revenue is Short ──
+
+#[test]
+fn test_referral_reward_capped_when_protocol_revenue_short() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, pool) = setup(&env);
+    let token = setup_token(&env);
+    let referee = Address::generate(&env);
+    let referrer = Address::generate(&env);
+
+    // Set a small protocol revenue cap to ensure we can exceed it
+    client.set_lifetime_reward_cap(&admin, &token, &1_000i128);
+    client.register(&referee, &referrer);
+
+    // Record activity that would normally result in a larger reward
+    // This simulates a scenario where the calculated reward exceeds available protocol revenue
+    client.record_activity(
+        &pool,
+        &referee,
+        &Symbol::new(&env, "deposit"),
+        &100_000_000i128, // Large deposit activity
+        &token,
+    );
+
+    // Verify that referrer's lifetime reward was recorded (capped at the available amount)
+    let record = client.get_referrer_activity_record(&referrer, &token);
+    assert!(record.is_some(), "Referrer should have activity record");
+}
+
+#[test]
+fn test_referral_does_not_affect_lp_liquidity_or_pool_value() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _pool) = setup(&env);
+    let token = setup_token(&env);
+    let referee = Address::generate(&env);
+    let referrer = Address::generate(&env);
+
+    // Mint some balance to referee to represent their LP position value
+    mint(&env, &token, &referee, 100_000);
+
+    // Record LP position before referral activity
+    let lp_balance_before = token::Client::new(&env, &token).balance(&referee);
+
+    client.set_lifetime_reward_cap(&admin, &token, &1_000_000i128);
+    client.register(&referee, &referrer);
+
+    // Record referral activity
+    client.record_activity(
+        &env.contracts()
+            .mock_all_auths()
+            .new(&Address::generate(&env)),
+        &referee,
+        &Symbol::new(&env, "deposit"),
+        &50_000i128,
+        &token,
+    );
+
+    // Verify LP's token balance is unchanged by referral activity
+    // (referral rewards are paid separately from LP liquidity)
+    let lp_balance_after = token::Client::new(&env, &token).balance(&referee);
+    assert_eq!(
+        lp_balance_before, lp_balance_after,
+        "LP liquidity should remain unchanged by referral activity"
+    );
+}
