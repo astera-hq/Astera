@@ -689,6 +689,23 @@ export class PoolClient extends BaseClient {
     );
   }
 
+  async withdrawCollateral(params: {
+    signer: Signer;
+    invoiceId: bigint | number;
+    depositor: string;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.depositor,
+      'withdraw_collateral',
+      [
+        nativeToScVal(params.invoiceId, { type: 'u64' }),
+        new Address(params.depositor).toScVal(),
+      ],
+      params.onProgress,
+    );
+  }
+
   async getCollateralConfig(): Promise<CollateralConfig> {
     const sim = await this.simulate('get_collateral_config', []);
     if (StellarRpc.Api.isSimulationError(sim)) {

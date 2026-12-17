@@ -47,6 +47,8 @@ export interface InvoiceActions {
   collateralModalOpen: boolean;
   setCollateralModalOpen: Dispatch<SetStateAction<boolean>>;
   handleDepositCollateral: () => Promise<void>;
+  handleWithdrawCollateral: () => Promise<void>;
+  withdrawCollateralLoading: boolean;
   disputeModalOpen: boolean;
   setDisputeModalOpen: Dispatch<SetStateAction<boolean>>;
   disputeReason: string;
@@ -107,6 +109,7 @@ export function useInvoiceActions(detail: InvoiceDetailData): InvoiceActions {
   const [newEvidenceHash, setNewEvidenceHash] = useState('');
   const [collateralAmount, setCollateralAmount] = useState<string>('');
   const [collateralLoading, setCollateralLoading] = useState(false);
+  const [withdrawCollateralLoading, setWithdrawCollateralLoading] = useState(false);
   const [collateralModalOpen, setCollateralModalOpen] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [privacyLoading, setPrivacyLoading] = useState(false);
@@ -234,6 +237,28 @@ export function useInvoiceActions(detail: InvoiceDetailData): InvoiceActions {
       console.error(e);
     } finally {
       setCollateralLoading(false);
+    }
+  }
+
+  async function handleWithdrawCollateral() {
+    if (!wallet.address || !invoice) return;
+
+    setWithdrawCollateralLoading(true);
+    try {
+      const signer = await sdkSigner(wallet.address);
+      await sdk.pool.withdrawCollateral({
+        signer,
+        invoiceId: invoice.id,
+        depositor: wallet.address,
+      });
+      toast.success('Collateral withdrawn to your wallet.');
+      await reload();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to withdraw collateral.';
+      toast.error(msg);
+      console.error(e);
+    } finally {
+      setWithdrawCollateralLoading(false);
     }
   }
 
@@ -435,6 +460,8 @@ export function useInvoiceActions(detail: InvoiceDetailData): InvoiceActions {
     collateralModalOpen,
     setCollateralModalOpen,
     handleDepositCollateral,
+    handleWithdrawCollateral,
+    withdrawCollateralLoading,
     disputeModalOpen,
     setDisputeModalOpen,
     disputeReason,
