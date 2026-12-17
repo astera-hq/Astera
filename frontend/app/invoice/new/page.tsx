@@ -6,6 +6,7 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import { useStore } from '@/lib/store';
 import { getMaxInvoiceAmount, getInvoiceClient, sdkSigner } from '@/lib/sdk';
+import { hashInvoiceTerms } from '@/lib/invoiceDocumentHash';
 import { toStroops, nativeToScVal, Address, xdr, INVOICE_CONTRACT_ID } from '@/lib/stellar';
 import { simulateContractCall } from '@/lib/simulateFee';
 import { useTransactionSimulation } from '@/hooks/useTransactionSimulation';
@@ -193,6 +194,16 @@ export default function NewInvoicePage() {
       const dueTimestamp = Math.floor(new Date(form.dueDate).getTime() / 1000);
       const amountStroops = toStroops(parseFloat(form.amount));
 
+      const metadataUri = form.metadataUri.trim() || undefined;
+      // Hash of the invoice terms, stored as the on-chain document hash.
+      const documentHash = await hashInvoiceTerms({
+        debtor: form.debtor.trim(),
+        amountStroops,
+        dueTimestamp,
+        description: form.description,
+        metadataUri,
+      });
+
       await getInvoiceClient().createInvoice({
         signer: await sdkSigner(wallet.address),
         owner: wallet.address,
@@ -200,7 +211,8 @@ export default function NewInvoicePage() {
         amount: amountStroops,
         dueDate: dueTimestamp,
         description: form.description,
-        verificationHash: 'frontend-placeholder-hash',
+        documentHash,
+        metadataUri,
       });
       toast.success('Invoice tokenized successfully!');
       router.push('/dashboard');
