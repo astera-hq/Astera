@@ -459,6 +459,15 @@
       "ofTotal": "{pct}% del total"
     },
     "defaults": {
+      "liquidateSection": "Facturas morosas listas para liquidar",
+      "liquidate": "Liquidar",
+      "liquidating": "Liquidando...",
+      "noDefaulted": "No hay facturas morosas pendientes de liquidación.",
+      "liquidateModalTitle": "Liquidar factura #{id}",
+      "liquidateModalDesc": "Esta acción liquida la factura morosa #{id}. Castigo previsto: {amount} de principal, registrado contra el pool. No se puede deshacer.",
+      "liquidateConfirmLabel": "Liquidar",
+      "liquidateSuccess": "La factura #{id} ha sido liquidada.",
+      "liquidateFailed": "No se pudo liquidar la factura.",
       "title": "Facturas vencidas",
       "description": "Monitorear y gestionar facturas cuya fecha de vencimiento ha pasado sin reembolso.",
       "actionRequired": "Accion requerida",
@@ -719,6 +728,7 @@
       "transactionFailed": "Transaccion fallida."
     },
     "governance": {
+      "voteUnavailable": "La votación no está disponible hasta que se carguen los saldos de los votantes.",
       "title": "Propuestas de gobernanza",
       "description": "Crear, votar y ejecutar propuestas de gobernanza para cambios de parametros del protocolo.",
       "createProposal": "Crear propuesta",
