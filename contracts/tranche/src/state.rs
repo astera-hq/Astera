@@ -64,4 +64,6 @@ pub enum DataKey {
     NonReentrantKey,
     InvoiceExposure(u64),
     Paused,
+    /// Pool contract allowed to fund invoices and receive repayments (#1934).
+    PoolCaller,
 }
