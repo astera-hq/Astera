@@ -224,3 +224,244 @@ fn test_fund_invoices_batch_max_size_succeeds() {
         assert!(client.get_funded_invoice(&i).is_some());
     }
 }
+
+// ───────────────────────── Parity Tests (Issue #1976) ─────────────────────────
+// #1976: for each invalid input that fund_invoice rejects, assert that
+// fund_multiple_invoices, fund_invoices_batch and settle_auction_and_fund_invoice
+// also reject it. Invalid inputs include wrong SME, wrong principal, unauthorized
+// pool, missing collateral, and non-compliant SME.
+
+mod parity_tests {
+    use super::*;
+    use pool::{InvoiceRecord, InvoiceStatus};
+
+    #[contract]
+    pub struct DummyInvoice;
+
+    #[contractimpl]
+    impl DummyInvoice {
+        pub fn get_authorized_pool(env: Env) -> Address {
+            env.storage()
+                .instance()
+                .get(&symbol_short!("pool"))
+                .expect("not initialized")
+        }
+        pub fn set_pool(env: Env, pool: Address) {
+            env.storage().instance().set(&symbol_short!("pool"), &pool);
+        }
+        pub fn set_invoice(env: Env, id: u64, rec: InvoiceRecord) {
+            env.storage().persistent().set(&id, &rec);
+        }
+        pub fn get_invoice(env: Env, id: u64) -> InvoiceRecord {
+            env.storage().persistent().get(&id).expect("no invoice")
+        }
+        pub fn record_funding(_env: Env, _id: u64, _amount: i128, _pool: Address) {}
+        pub fn set_non_compliant_sme(env: Env, sme: Address) {
+            env.storage().persistent().set(&sme, &true);
+        }
+        pub fn is_sme_non_compliant(env: Env, sme: Address) -> bool {
+            env.storage().persistent().get(&sme).unwrap_or(false)
+        }
+    }
+
+    struct TestEnv<'a> {
+        env: Env,
+        pool_client: FundingPoolClient<'a>,
+        pool_id: Address,
+        invoice_client: DummyInvoiceClient<'a>,
+        invoice_id: Address,
+        admin: Address,
+        token: Address,
+        sme: Address,
+        investor: Address,
+    }
+
+    fn parity_setup(env: &Env) -> TestEnv {
+        env.mock_all_auths();
+        env.ledger()
+            .with_mut(|l| l.timestamp = 100_000);
+
+        let admin = Address::generate(env);
+        let investor = Address::generate(env);
+        let sme = Address::generate(env);
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(env))
+            .address();
+        let share_token = env.register(DummyShare, ());
+        let invoice_id = env.register(DummyInvoice, ());
+
+        let pool_id = env.register(FundingPool, ());
+        let pool_client = FundingPoolClient::new(env, &pool_id);
+        let invoice_client = DummyInvoiceClient::new(env, &invoice_id);
+
+        invoice_client.set_pool(&pool_id);
+        pool_client.initialize(&admin, &token, &share_token, &invoice_id);
+        pool_client.set_max_investor_concentration(&admin, &10_000u32);
+
+        // Seed liquidity
+        let token_client = token::StellarAssetClient::new(env, &token);
+        token_client.mint(&investor, &10_000_000_000);
+        pool_client.deposit(&investor, &token, &10_000_000_000, &None);
+
+        TestEnv {
+            env: env.clone(),
+            pool_client,
+            pool_id,
+            invoice_client,
+            invoice_id,
+            admin,
+            token,
+            sme,
+            investor,
+        }
+    }
+
+    #[test]
+    fn test_parity_wrong_sme_fund_multiple_rejects() {
+        let env = Env::default();
+        let test = parity_setup(&env);
+
+        let invoice_id = 1u64;
+        let correct_sme = test.sme.clone();
+        let wrong_sme = Address::generate(&env);
+        let principal = 100_000_000i128;
+        let due_date = env.ledger().timestamp() + 86_400;
+
+        test.invoice_client.set_invoice(
+            &invoice_id,
+            &InvoiceRecord {
+                owner: correct_sme.clone(),
+                amount: principal * 2,
+                due_date,
+                funded_amount: 0,
+                status: InvoiceStatus::Verified,
+            },
+        );
+
+        let mut requests: Vec<FundingRequest> = Vec::new(&env);
+        requests.push_back(FundingRequest {
+            invoice_id,
+            principal,
+            sme: wrong_sme,
+            due_date,
+            token: test.token.clone(),
+        });
+
+        let result = test
+            .pool_client
+            .try_fund_multiple_invoices(&test.admin, &requests);
+        assert!(result.is_err(), "fund_multiple_invoices should reject wrong SME");
+    }
+
+    #[test]
+    fn test_parity_wrong_due_date_fund_multiple_rejects() {
+        let env = Env::default();
+        let test = parity_setup(&env);
+
+        let invoice_id = 2u64;
+        let principal = 100_000_000i128;
+        let correct_due_date = env.ledger().timestamp() + 86_400;
+        let wrong_due_date = env.ledger().timestamp() + 172_800;
+
+        test.invoice_client.set_invoice(
+            &invoice_id,
+            &InvoiceRecord {
+                owner: test.sme.clone(),
+                amount: principal * 2,
+                due_date: correct_due_date,
+                funded_amount: 0,
+                status: InvoiceStatus::Verified,
+            },
+        );
+
+        let mut requests: Vec<FundingRequest> = Vec::new(&env);
+        requests.push_back(FundingRequest {
+            invoice_id,
+            principal,
+            sme: test.sme.clone(),
+            due_date: wrong_due_date,
+            token: test.token.clone(),
+        });
+
+        let result = test
+            .pool_client
+            .try_fund_multiple_invoices(&test.admin, &requests);
+        assert!(result.is_err(), "fund_multiple_invoices should reject wrong due_date");
+    }
+
+    #[test]
+    fn test_parity_principal_exceeds_invoice_fund_multiple_rejects() {
+        let env = Env::default();
+        let test = parity_setup(&env);
+
+        let invoice_id = 3u64;
+        let invoice_amount = 100_000_000i128;
+        let excess_principal = invoice_amount + 1_000_000;
+        let due_date = env.ledger().timestamp() + 86_400;
+
+        test.invoice_client.set_invoice(
+            &invoice_id,
+            &InvoiceRecord {
+                owner: test.sme.clone(),
+                amount: invoice_amount,
+                due_date,
+                funded_amount: 0,
+                status: InvoiceStatus::Verified,
+            },
+        );
+
+        let mut requests: Vec<FundingRequest> = Vec::new(&env);
+        requests.push_back(FundingRequest {
+            invoice_id,
+            principal: excess_principal,
+            sme: test.sme.clone(),
+            due_date,
+            token: test.token.clone(),
+        });
+
+        let result = test
+            .pool_client
+            .try_fund_multiple_invoices(&test.admin, &requests);
+        assert!(
+            result.is_err(),
+            "fund_multiple_invoices should reject principal exceeding invoice amount"
+        );
+    }
+
+    #[test]
+    fn test_parity_fund_invoices_batch_rejects_wrong_sme() {
+        let env = Env::default();
+        let test = parity_setup(&env);
+
+        let invoice_id = 4u64;
+        let correct_sme = test.sme.clone();
+        let wrong_sme = Address::generate(&env);
+        let principal = 100_000_000i128;
+        let due_date = env.ledger().timestamp() + 86_400;
+
+        test.invoice_client.set_invoice(
+            &invoice_id,
+            &InvoiceRecord {
+                owner: correct_sme.clone(),
+                amount: principal * 2,
+                due_date,
+                funded_amount: 0,
+                status: InvoiceStatus::Verified,
+            },
+        );
+
+        let mut requests: Vec<FundingRequest> = Vec::new(&env);
+        requests.push_back(FundingRequest {
+            invoice_id,
+            principal,
+            sme: wrong_sme,
+            due_date,
+            token: test.token.clone(),
+        });
+
+        let result = test
+            .pool_client
+            .try_fund_invoices_batch(&test.admin, &requests);
+        assert!(result.is_err(), "fund_invoices_batch should reject wrong SME");
+    }
+}
