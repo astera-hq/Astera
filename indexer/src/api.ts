@@ -3,7 +3,7 @@
 import express from 'express';
 import Database from 'better-sqlite3';
 import { register, collectDefaultMetrics, Gauge } from 'prom-client';
-import { getEvents, getPoolHistory, getAnalyticsSummary, searchInvoices } from './db';
+import { getEvents, getPoolHistory, getAnalyticsSummary, searchInvoices, getOpenListingIds, getTrancheRealizedApy } from './db';
 
 export function startApiServer(db: Database.Database, port: number): void {
   const app = express();
@@ -134,6 +134,23 @@ export function startMetricsServer(db: Database.Database, port: number): void {
   });
 
   const app = express();
+  app.get('/tranches/:token/apy', (req, res) => {
+    try {
+      const apy = getTrancheRealizedApy(db, req.params.token);
+      res.json({ token: req.params.token, ...apy });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/secondary-market/listings/open', (_req, res) => {
+    try {
+      res.json({ listingIds: getOpenListingIds(db) });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.get('/metrics', async (_req, res) => {
     try {
       const dbAny = db as any;
