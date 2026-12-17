@@ -68,3 +68,43 @@ export async function isSafeWebhookUrl(
     return false;
   }
 }
+
+/** Get a validated address for a webhook URL after confirming it's safe. */
+export async function validateAndGetAddress(
+  rawUrl: string,
+  lookup: LookupAll = (hostname, options) => dns.lookup(hostname, options),
+): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS URLs are allowed');
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (BLOCKED_HOSTNAMES.has(hostname)) {
+    throw new Error('Blocked hostname');
+  }
+
+  try {
+    const addresses = await lookup(hostname, { all: true });
+    if (addresses.length === 0) {
+      throw new Error('No addresses resolved');
+    }
+
+    const publicAddresses = addresses.filter(
+      ({ address, family }) => !isPrivateAddress(address, family),
+    );
+    if (publicAddresses.length === 0) {
+      throw new Error('No public addresses available');
+    }
+
+    return publicAddresses[0]!.address;
+  } catch (e) {
+    throw e instanceof Error ? e : new Error('Failed to resolve address');
+  }
+}

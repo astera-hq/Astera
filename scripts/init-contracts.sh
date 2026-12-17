@@ -59,16 +59,40 @@ set -eu
 : "${ARBITRATION_MIN_STAKE:=1000000000}"
 : "${ORACLE_MIN_STAKE:=1000000000}"
 # Senior/Junior tranche share tokens. In production these should be distinct
-# tranche token contract addresses; they default to the share token so a fresh
-# deploy runs without extra setup. Override per environment as needed.
-: "${TRANCHE_SENIOR_SHARE_TOKEN_ID:=$SHARE_CONTRACT_ID}"
-: "${TRANCHE_JUNIOR_SHARE_TOKEN_ID:=$SHARE_CONTRACT_ID}"
+# tranche token contract addresses. If not set, the script deploys two dedicated
+# share token instances. Override per environment as needed.
 : "${TRANCHE_CONFIG:={senior_target_yield_bps: 1000, senior_advance_rate_bps: 5000, junior_first_loss_bps: 2000}}"
+
+# Allow setting tranche share tokens, but validate they're not equal
+TRANCHE_SENIOR_SHARE_TOKEN_ID="${TRANCHE_SENIOR_SHARE_TOKEN_ID:-}"
+TRANCHE_JUNIOR_SHARE_TOKEN_ID="${TRANCHE_JUNIOR_SHARE_TOKEN_ID:-}"
+
+if [ -n "$TRANCHE_SENIOR_SHARE_TOKEN_ID" ] && [ -n "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" ]; then
+  if [ "$TRANCHE_SENIOR_SHARE_TOKEN_ID" = "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" ]; then
+    echo "ERROR: TRANCHE_SENIOR_SHARE_TOKEN_ID and TRANCHE_JUNIOR_SHARE_TOKEN_ID must be different" >&2
+    exit 1
+  fi
+elif [ -z "$TRANCHE_SENIOR_SHARE_TOKEN_ID" ] && [ -z "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" ]; then
+  : # Will deploy them below
+elif [ -n "$TRANCHE_SENIOR_SHARE_TOKEN_ID" ] || [ -n "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" ]; then
+  echo "ERROR: Both TRANCHE_SENIOR_SHARE_TOKEN_ID and TRANCHE_JUNIOR_SHARE_TOKEN_ID must be set, or both must be unset" >&2
+  exit 1
+fi
 
 STELLAR_ARGS="--source $DEPLOYER_KEY --network $NETWORK"
 if [ -n "${RPC_URL:-}" ]; then
   STELLAR_ARGS="$STELLAR_ARGS --rpc-url $RPC_URL"
 fi
+
+deploy_share_token() {
+  local name="$1"
+  local wasm="${2:-contracts/share/target/wasm32-unknown-unknown/release/share.wasm}"
+  echo "==> Deploying $name..."
+  stellar contract deploy \
+    --wasm "$wasm" \
+    $STELLAR_ARGS \
+    2>&1 | tail -1
+}
 
 invoke() {
   local contract_id="$1"
@@ -79,6 +103,19 @@ invoke() {
     return 1
   fi
 }
+
+# Deploy tranche share tokens if not provided
+DEPLOY_TRANCHE_TOKENS=0
+if [ -z "$TRANCHE_SENIOR_SHARE_TOKEN_ID" ]; then
+  echo "=== Deploying tranche share tokens ==="
+  TRANCHE_SENIOR_SHARE_TOKEN_ID=$(deploy_share_token "tranche senior share token")
+  TRANCHE_JUNIOR_SHARE_TOKEN_ID=$(deploy_share_token "tranche junior share token")
+  if [ "$TRANCHE_SENIOR_SHARE_TOKEN_ID" = "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" ]; then
+    echo "ERROR: Deployed tranche share tokens have the same ID" >&2
+    exit 1
+  fi
+  DEPLOY_TRANCHE_TOKENS=1
+fi
 
 # Order: access_control -> share -> compliance -> oracle_registry -> invoice ->
 # pool -> credit_score -> governance -> secondary_market -> auction -> insurance
@@ -98,6 +135,23 @@ invoke "$SHARE_CONTRACT_ID" \
   --decimals 7 \
   --name '"Astera Share Token"' \
   --symbol '"ASTR"'
+
+# Initialize tranche share tokens if they were just deployed
+if [ "$DEPLOY_TRANCHE_TOKENS" = "1" ]; then
+  invoke "$TRANCHE_SENIOR_SHARE_TOKEN_ID" \
+    initialize \
+    --admin "$ADMIN_ADDRESS" \
+    --decimals 7 \
+    --name '"Tranche Senior Share Token"' \
+    --symbol '"TRSR"'
+
+  invoke "$TRANCHE_JUNIOR_SHARE_TOKEN_ID" \
+    initialize \
+    --admin "$ADMIN_ADDRESS" \
+    --decimals 7 \
+    --name '"Tranche Junior Share Token"' \
+    --symbol '"TRJR"'
+fi
 
 invoke "$COMPLIANCE_CONTRACT_ID" \
   initialize \
@@ -215,5 +269,12 @@ invoke "$REFERRAL_CONTRACT_ID" \
   set_access_control \
   --admin "$ADMIN_ADDRESS" \
   --access_control "$ACCESS_CONTROL_CONTRACT_ID"
+
+if [ "$DEPLOY_TRANCHE_TOKENS" = "1" ]; then
+  echo ""
+  echo "=== Tranche share tokens deployed and initialized ==="
+  echo "    Tranche Senior Share Token: $TRANCHE_SENIOR_SHARE_TOKEN_ID"
+  echo "    Tranche Junior Share Token: $TRANCHE_JUNIOR_SHARE_TOKEN_ID"
+fi
 
 echo "=== All contracts initialized successfully ==="
