@@ -17,6 +17,22 @@ import type {
   InvoiceMetadata,
 } from '@/lib/types';
 
+// Mirrors pool.withdraw_collateral: an unfunded, unsettled deposit can be
+// withdrawn once its invoice is cancelled or expired, or COLLATERAL_WITHDRAW_TIMEOUT_SECS
+// after posting. Repayment already returns collateral, so funded deposits are never withdrawn here.
+const COLLATERAL_WITHDRAW_TIMEOUT_SECS = 30 * 24 * 60 * 60;
+
+function canWithdrawCollateral(
+  deposit: CollateralDeposit,
+  fundedInvoice: FundedInvoice | null,
+  status: InvoiceMetadata['status'],
+): boolean {
+  if (deposit.settled || fundedInvoice) return false;
+  if (status === 'Cancelled' || status === 'Expired') return true;
+  const nowSec = Math.floor(Date.now() / 1000);
+  return nowSec >= deposit.postedAt + COLLATERAL_WITHDRAW_TIMEOUT_SECS;
+}
+
 /** Collateral configuration, posting/top-up form and live risk states. */
 interface CollateralPanelProps {
   collateralConfig: CollateralConfig | null;
@@ -39,6 +55,8 @@ interface CollateralPanelProps {
   remainingDue: bigint;
   onOpenDeposit: () => void;
   onDepositCollateral: () => void;
+  onWithdrawCollateral: () => void;
+  withdrawCollateralLoading: boolean;
 }
 
 export default function CollateralPanel({
@@ -61,6 +79,8 @@ export default function CollateralPanel({
   fullyRepaid,
   remainingDue,
   onOpenDeposit,
+  onWithdrawCollateral,
+  withdrawCollateralLoading,
   onDepositCollateral,
 }: CollateralPanelProps) {
   if (
@@ -210,6 +230,15 @@ export default function CollateralPanel({
                 Collateral is locked until the invoice is fully repaid, at which point it will be
                 automatically returned to your wallet.
               </div>
+              {isOwner && canWithdrawCollateral(collateralDeposit, fundedInvoice, metadata.status) && (
+                <button
+                  onClick={onWithdrawCollateral}
+                  disabled={withdrawCollateralLoading}
+                  className="w-full px-5 py-3 bg-brand-gold text-brand-dark font-semibold rounded-xl hover:bg-brand-amber transition-colors disabled:opacity-60"
+                >
+                  {withdrawCollateralLoading ? 'Withdrawing...' : 'Withdraw Collateral'}
+                </button>
+              )}
               {isOwner && !fullyRepaid && (
                 <button
                   onClick={onOpenDeposit}

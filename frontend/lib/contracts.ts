@@ -1067,9 +1067,9 @@ export async function buildSetFactoringFeeTx(
 }
 
 /**
- * NOTE: mark_defaulted currently requires pool.require_auth() in the Invoice contract.
- * Since the Pool contract lacks a wrapper, this call may fail from a standard admin wallet
- * unless the contract admin is also the pool address stored in the invoice.
+ * Marks an expired funded invoice as defaulted. The Invoice contract accepts the
+ * caller as a registered keeper (`add_keeper`), so the connected admin wallet signs
+ * as the keeper; the pool contract id cannot sign and is not passed.
  */
 /** Builds the unsigned liquidate_invoice call for a defaulted invoice. The caller must authorize it. */
 export async function buildLiquidateInvoiceTx(caller: string, invoiceId: number): Promise<string> {
@@ -1111,7 +1111,7 @@ export async function buildMarkDefaultedTx(admin: string, invoiceId: number): Pr
       contract.call(
         'mark_defaulted',
         nativeToScVal(invoiceId, { type: 'u64' }),
-        new Address(POOL_CONTRACT_ID).toScVal(), // Attempting with Pool contract ID
+        new Address(admin).toScVal(), // Registered keeper signs as itself
       ),
     )
     .setTimeout(30)

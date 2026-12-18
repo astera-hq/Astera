@@ -169,6 +169,8 @@ export default function InvoiceDetailPage() {
           remainingDue={remainingDue}
           onOpenDeposit={() => actions.setCollateralModalOpen(true)}
           onDepositCollateral={() => void actions.handleDepositCollateral()}
+          onWithdrawCollateral={() => void actions.handleWithdrawCollateral()}
+          withdrawCollateralLoading={actions.withdrawCollateralLoading}
         />
 
         <CoFundingPanel
