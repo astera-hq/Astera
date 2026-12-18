@@ -37,6 +37,7 @@ import type { PoolTokenTotals, RateModelConfig } from '@/lib/types';
 import { simulateContractCall } from '@/lib/simulateFee';
 import { useTransactionSimulation } from '@/hooks/useTransactionSimulation';
 import EstimatedFee from '@/components/EstimatedFee';
+import DepositYieldEstimate from '@/components/DepositYieldEstimate';
 import { RateCurveChart } from '@/components/analytics';
 import { useTranslations } from 'next-intl';
 
@@ -516,6 +517,13 @@ export default function InvestPage() {
                             }}
                           />
                         </div>
+                        {wallet.address && selectedToken && mode === 'deposit' && amount && parseFloat(amount) > 0 && (
+                        <DepositYieldEstimate
+                          source={wallet.address}
+                          token={selectedToken}
+                          stroops={toStroops(parseFloat(amount))}
+                        />
+                      )}
                         {amount && remainingTokenCapacity !== null && (
                           <p
                             className={`mt-1 text-xs ${

@@ -10,6 +10,7 @@ import { Horizon } from '@stellar/stellar-sdk';
 import { parseEvents } from './parser';
 import { initDb, storeEvents, getLatestLedger, upsertPoolHistory, upsertAnalyticsSummary } from './db';
 import { startApiServer, startMetricsServer } from './api';
+import { findReorgFrom, initReorgTables, rewindCursor, rollbackFrom } from './reorg';
 
 const HORIZON_URL = process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org';
 const CONTRACT_IDS = (process.env.CONTRACT_IDS || '').split(',').filter(Boolean);
@@ -26,6 +27,7 @@ async function main() {
 
   // Initialize database
   const db = initDb(DB_PATH);
+  initReorgTables(db);
 
   // Start API server
   startApiServer(db, API_PORT);
@@ -68,6 +70,17 @@ async function pollLoop(db: any) {
         .call();
 
       const events = parseEvents(response.records || []);
+
+      // Verify the chain before storing anything from this page. A reorg rolls back the
+      // affected ledgers and rewinds the cursor so they are indexed again from the canonical
+      // chain (#1958).
+      const reorgFrom = await findReorgFrom(db, horizon, events.map((e) => e.ledgerSequence));
+      if (reorgFrom !== null) {
+        rollbackFrom(db, reorgFrom);
+        cursor = rewindCursor(reorgFrom);
+        await new Promise((resolve) => setTimeout(resolve, POLLING_INTERVAL_MS));
+        continue;
+      }
 
       if (events.length > 0) {
         storeEvents(db, events);
