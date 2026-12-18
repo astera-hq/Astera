@@ -1,6 +1,6 @@
 # Astera
 
-[![Soroban Contracts CI](https://github.com/Jayy4rl/Astera/actions/workflows/contracts.yml/badge.svg?branch=main)](https://github.com/Jayy4rl/Astera/actions/workflows/contracts.yml)
+[![Soroban Contracts CI](https://github.com/astera-hq/Astera/actions/workflows/contracts.yml/badge.svg?branch=main)](https://github.com/astera-hq/Astera/actions/workflows/contracts.yml)
 [![codecov](https://codecov.io/gh/astera-hq/Astera/branch/main/graph/badge.svg)](https://codecov.io/gh/astera-hq/Astera)
 
 **Real World Assets on Stellar. Invoice financing for emerging markets.**
