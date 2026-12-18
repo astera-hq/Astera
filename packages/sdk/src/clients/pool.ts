@@ -284,6 +284,60 @@ export class PoolClient extends BaseClient {
     );
   }
 
+  /** One read of every token position for an investor (get_investor_position_summary). */
+  async getInvestorPositionSummary(investor: string): Promise<{
+    token: string;
+    deposited: bigint;
+    availableShares: bigint;
+    deployedShares: bigint;
+    earned: bigint;
+    pendingYield: bigint;
+  }[]> {
+    const sim = await this.simulate('get_investor_position_summary', [
+      new Address(investor).toScVal(),
+    ]);
+    if (StellarRpc.Api.isSimulationError(sim)) {
+      throw new Error(`Simulation failed: ${sim.error}`);
+    }
+    const raw = scValToNative(sim.result!.retval) as { deposits?: Record<string, unknown>[] };
+    return (raw.deposits ?? []).map((d) => ({
+      token: d.token as string,
+      deposited: BigInt(String(d.deposited)),
+      availableShares: BigInt(String(d.available_shares)),
+      deployedShares: BigInt(String(d.deployed_shares)),
+      earned: BigInt(String(d.earned)),
+      pendingYield: BigInt(String(d.pending_yield)),
+    }));
+  }
+
+  /** Trailing inflow per second for a token, used to estimate queue wait. */
+  async getTrailingInflowRate(token: string): Promise<bigint> {
+    const sim = await this.simulate('get_trailing_inflow_rate', [new Address(token).toScVal()]);
+    if (StellarRpc.Api.isSimulationError(sim)) {
+      throw new Error(`Simulation failed: ${sim.error}`);
+    }
+    return BigInt(String(scValToNative(sim.result!.retval)));
+  }
+
+  async adjustWithdrawalRequest(params: {
+    signer: Signer;
+    investor: string;
+    token: string;
+    newShares: bigint;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'adjust_withdrawal_request',
+      [
+        new Address(params.investor).toScVal(),
+        new Address(params.token).toScVal(),
+        nativeToScVal(params.newShares, { type: 'i128' }),
+      ],
+      params.onProgress,
+    );
+  }
+
   async getWithdrawalQueue(token: string): Promise<WithdrawalRequest[]> {
     const sim = await this.simulate('get_withdrawal_queue', [
       new Address(token).toScVal(),

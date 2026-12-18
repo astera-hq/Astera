@@ -1071,6 +1071,34 @@ export async function buildSetFactoringFeeTx(
  * Since the Pool contract lacks a wrapper, this call may fail from a standard admin wallet
  * unless the contract admin is also the pool address stored in the invoice.
  */
+/** Builds the unsigned liquidate_invoice call for a defaulted invoice. The caller must authorize it. */
+export async function buildLiquidateInvoiceTx(caller: string, invoiceId: number): Promise<string> {
+  const account = await getRpcAccount(caller);
+  const contract = new Contract(POOL_CONTRACT_ID);
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK,
+  })
+    .addOperation(
+      contract.call(
+        "liquidate_invoice",
+        new Address(caller).toScVal(),
+        nativeToScVal(invoiceId, { type: "u64" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+
+  const prepared = StellarRpc.assembleTransaction(tx, sim).build();
+  return prepared.toXDR();
+}
+
 export async function buildMarkDefaultedTx(admin: string, invoiceId: number): Promise<string> {
   const account = await getRpcAccount(admin);
   const contract = new Contract(INVOICE_CONTRACT_ID);
