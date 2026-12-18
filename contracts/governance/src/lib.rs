@@ -372,6 +372,7 @@ pub enum GovernanceError {
     // branch on.
     AlreadyInitialized = 15,
     Paused = 16,
+    CategoryMismatch = 17,
 }
 
 type GovernanceResult<T> = Result<T, GovernanceError>;
@@ -418,6 +419,16 @@ fn quorum_for_category(config: &GovernanceConfig, category: &ProposalCategory) -
         ProposalCategory::ParameterChange => config.quorum_bps,
         ProposalCategory::Treasury => config.treasury_quorum_bps,
         ProposalCategory::Critical => config.critical_quorum_bps,
+    }
+}
+
+fn required_category_for_action(action: &GovernanceAction) -> ProposalCategory {
+    match action {
+        GovernanceAction::Pool(PoolAction::SetPoolTreasury(_)) => ProposalCategory::Treasury,
+        GovernanceAction::OracleRegistry(OracleRegistryAction::SetOracleRegistryTreasury(_)) => {
+            ProposalCategory::Treasury
+        }
+        _ => ProposalCategory::ParameterChange,
     }
 }
 
@@ -634,6 +645,9 @@ impl Governance {
             .get(&DataKey::ProposalCount)
             .unwrap_or(0);
         let id = count + 1;
+        if category != required_category_for_action(&action) {
+            return Err(GovernanceError::CategoryMismatch);
+        }
         let quorum_bps = quorum_for_category(&config, &category);
         let proposal = Proposal {
             id,
@@ -757,7 +771,7 @@ impl Governance {
         if env.ledger().timestamp()
             < proposal
                 .voting_ends_at
-                .saturating_add(config.execution_delay_secs)
+                .saturating_add(proposal.execution_delay)
         {
             return Err(GovernanceError::TimelockActive);
         }
