@@ -1861,6 +1861,33 @@ export async function buildDisputeAttestationTx(params: {
   return StellarRpc.assembleTransaction(tx, sim).build().toXDR();
 }
 
+export async function buildRequestComplianceReviewTx(params: {
+  caller: string;
+  address: string;
+  reason: string;
+}): Promise<string> {
+  const account = await getRpcAccount(params.caller);
+  const contract = new Contract(requireComplianceContractId());
+
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
+    .addOperation(
+      contract.call(
+        'request_review',
+        new Address(params.caller).toScVal(),
+        new Address(params.address).toScVal(),
+        nativeToScVal(params.reason, { type: 'string' }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+  return StellarRpc.assembleTransaction(tx, sim).build().toXDR();
+}
+
 export async function buildResolveAttestationDisputeTx(params: {
   admin: string;
   attestationId: number;

@@ -10,6 +10,8 @@ import PoolStats from '@/components/PoolStats';
 import { APYCalculator } from '@/components/APYCalculator';
 import { ScenarioModeler } from '@/components/ScenarioModeler';
 import ConfirmActionModal from '@/components/ConfirmActionModal';
+import ProtocolPausedBanner from '@/components/ProtocolPausedBanner';
+import { useProtocolPaused } from '@/hooks/useProtocolPaused';
 import {
   getPoolConfig,
   getInvestorPosition,
@@ -57,6 +59,8 @@ export default function InvestPage() {
   // route them through a confirmation dialog first (deposits stay direct, since
   // they're easily reversed by a later withdrawal).
   const [confirmWithdrawOpen, setConfirmWithdrawOpen] = useState(false);
+  const protocolPaused = useProtocolPaused();
+  const pauseBlocksActions = protocolPaused === true;
 
   const [acceptedTokens, setAcceptedTokens] = useState<string[]>([]);
   const [selectedToken, setSelectedToken] = useState<string>('');
@@ -427,6 +431,7 @@ export default function InvestPage() {
                   ))}
                 </div>
 
+                <ProtocolPausedBanner paused={protocolPaused} />
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div>
                     <label className="block text-sm text-brand-muted mb-2">{t('stablecoin')}</label>
@@ -612,6 +617,7 @@ export default function InvestPage() {
                       !amount ||
                       !selectedToken ||
                       showDepositWarning ||
+                      pauseBlocksActions ||
                       depositAtCapacity ||
                       depositExceedsCap ||
                       simulation.status === 'loading'
@@ -633,7 +639,7 @@ export default function InvestPage() {
                     <button
                       type="button"
                       onClick={() => void submitTransaction()}
-                      disabled={txLoading || !amount || !selectedToken}
+                      disabled={pauseBlocksActions || txLoading || !amount || !selectedToken}
                       className="w-full py-3 border border-brand-border text-white font-semibold rounded-xl hover:border-brand-gold/50 transition-colors disabled:opacity-60"
                     >
                       {t('retry')}
