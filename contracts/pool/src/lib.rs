@@ -695,6 +695,10 @@ pub enum DataKey {
     RateRecord(Address, u32),
     // #866: optional default-insurance reserve integration
     InsuranceContract,
+    // Tranche integration (#1934)
+    TrancheContract,
+    TrancheFunded(u64),
+    TrancheDeployed(Address),
 }
 
 // #1620/#1621: per-holder yield accrual state. Kept in its own key enum
@@ -764,6 +768,33 @@ const SECONDARY_MARKET_CONTRACT: Symbol = symbol_short!("mkt_ctrt");
 // limit); pool keeps only the storage mutation, gated to this trusted caller,
 // mirroring market_settle_listing's pattern for secondary_market above.
 const RISK_CONTRACT: Symbol = symbol_short!("risk_ctr");
+
+/// Record of an invoice funded from tranche capital rather than pool liquidity (#1934).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrancheFundedInvoice {
+    pub token: Address,
+    pub principal: i128,
+    pub funded_at: u64,
+}
+
+#[contractclient(name = "TrancheContractClient")]
+pub trait TrancheContract {
+    fn fund_invoice_to_sme(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        sme: Address,
+        total_amount: i128,
+    ) -> (i128, i128);
+    fn repay_invoice_from_tranches(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        total_due: i128,
+        elapsed_secs: u64,
+    ) -> (i128, i128);
+}
 
 #[contractclient(name = "CreditScoreClient")]
 pub trait CreditScoreContract {
@@ -4240,6 +4271,159 @@ impl FundingPool {
         Ok(())
     }
 
+    /// Point the pool at its tranche contract (#1934). Admin only.
+    pub fn set_tranche_contract(env: Env, admin: Address, tranche: Address) -> Result<(), PoolError> {
+        admin.require_auth();
+        bump_instance(&env);
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::TrancheContract, &tranche);
+        Ok(())
+    }
+
+    /// Fund an invoice from tranche capital (#1934). The invoice checks match
+    /// `fund_invoice`, but the tranche contract pays the SME and the pool's own
+    /// liquidity (`TokenTotals`) is not touched. Tranche deployments are tracked per
+    /// token in `TrancheDeployed`, separate from pool accounting (#3a).
+    pub fn fund_invoice_via_tranches(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+        principal: i128,
+        sme: Address,
+        due_date: u64,
+        token: Address,
+    ) -> Result<(), PoolError> {
+        admin.require_auth();
+        bump_instance(&env);
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin)?;
+
+        if principal <= 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+        if env.storage().persistent().has(&DataKey::TrancheFunded(invoice_id)) {
+            return Err(PoolError::DuplicateInvoiceId);
+        }
+        let accepted_tokens: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AcceptedTokens)
+            .ok_or(PoolError::NotInitialized)?;
+        let mut token_ok = false;
+        for i in 0..accepted_tokens.len() {
+            if accepted_tokens.get(i).ok_or(PoolError::StorageCorrupted)? == token {
+                token_ok = true;
+                break;
+            }
+        }
+        if !token_ok {
+            return Err(PoolError::TokenNotAccepted);
+        }
+        let now = env.ledger().timestamp();
+        if now >= due_date {
+            return Err(PoolError::InvoiceExpired);
+        }
+
+        let config = get_config_cached(&env)?;
+        let this_contract = env.current_contract_address();
+        let invoice_client = InvoiceContractClient::new(&env, &config.invoice_contract);
+        match invoice_client.try_get_authorized_pool() {
+            Ok(Ok(ref auth_pool)) if auth_pool == &this_contract => {}
+            _ => return Err(PoolError::InvoicePoolMismatch),
+        }
+        let invoice = invoice_client.get_invoice(&invoice_id);
+        if sme != invoice.owner {
+            return Err(PoolError::FundingSmeMismatch);
+        }
+        if due_date != invoice.due_date {
+            return Err(PoolError::FundingDueDateMismatch);
+        }
+        let remaining = invoice
+            .amount
+            .checked_sub(invoice.funded_amount)
+            .ok_or(PoolError::AmountOverflow)?;
+        if principal > remaining {
+            return Err(PoolError::FundingExceedsInvoice);
+        }
+
+        let tranche: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheContract)
+            .ok_or(PoolError::NotInitialized)?;
+
+        Self::non_reentrant_start(&env);
+        TrancheContractClient::new(&env, &tranche).fund_invoice_to_sme(&token, &invoice_id, &sme, &principal);
+        let _ = invoice_client.try_record_funding(&invoice_id, &principal, &this_contract);
+        env.storage().persistent().set(
+            &DataKey::TrancheFunded(invoice_id),
+            &TrancheFundedInvoice {
+                token: token.clone(),
+                principal,
+                funded_at: now,
+            },
+        );
+        let deployed: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheDeployed(token.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::TrancheDeployed(token.clone()),
+            &deployed.checked_add(principal).ok_or(PoolError::AmountOverflow)?,
+        );
+        env.events()
+            .publish((EVT, symbol_short!("tr_fund")), (invoice_id, token, principal));
+        Self::non_reentrant_end(&env);
+        Ok(())
+    }
+
+    /// Repay a tranche-funded invoice (#1934). The payer pays the pool, the pool
+    /// forwards the payment to the tranche contract, and the waterfall splits it.
+    /// This route only takes a full repayment (at least the principal).
+    fn repay_tranche_invoice(
+        env: &Env,
+        invoice_id: u64,
+        payer: Address,
+        amount: i128,
+        funded: TrancheFundedInvoice,
+    ) -> Result<(), PoolError> {
+        if amount < funded.principal {
+            return Err(PoolError::InvalidAmount);
+        }
+        let tranche: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheContract)
+            .ok_or(PoolError::NotInitialized)?;
+
+        Self::non_reentrant_start(env);
+        token::Client::new(env, &funded.token).transfer(&payer, &env.current_contract_address(), &amount);
+        let elapsed = env.ledger().timestamp().saturating_sub(funded.funded_at);
+        TrancheContractClient::new(env, &tranche).repay_invoice_from_tranches(
+            &funded.token,
+            &invoice_id,
+            &amount,
+            &elapsed,
+        );
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TrancheFunded(invoice_id));
+        let deployed: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheDeployed(funded.token.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::TrancheDeployed(funded.token.clone()),
+            &deployed.checked_sub(funded.principal).ok_or(PoolError::AmountOverflow)?,
+        );
+        env.events()
+            .publish((EVT, symbol_short!("tr_repay")), (invoice_id, funded.token.clone(), amount));
+        Self::non_reentrant_end(env);
+        Ok(())
+    }
+
     pub fn repay_invoice(
         env: Env,
         invoice_id: u64,
@@ -4248,6 +4432,13 @@ impl FundingPool {
     ) -> Result<(), PoolError> {
         payer.require_auth();
         bump_instance(&env);
+        if let Some(funded) = env
+            .storage()
+            .persistent()
+            .get::<_, TrancheFundedInvoice>(&DataKey::TrancheFunded(invoice_id))
+        {
+            return Self::repay_tranche_invoice(&env, invoice_id, payer, amount, funded);
+        }
         // #779: repayment is explicitly exempt from the pause guard — see
         // the policy note on `pause()`.
         Self::repay_invoice_request(&env, invoice_id, payer, amount)

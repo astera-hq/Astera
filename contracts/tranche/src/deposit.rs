@@ -27,6 +27,18 @@ pub fn deposit(env: &Env, investor: Address, token: Address, tranche: TrancheCla
 
     let mut position: InvestorPosition = env.storage().instance().get(&key).unwrap_or_default();
 
+    // Shares are priced against the pool as it was before this deposit (#1933).
+    let (pre_deposit_value, pre_total_shares) = match tranche {
+        TrancheClass::Senior => (
+            pool.senior.deposited + pool.senior.earned - pool.senior.losses,
+            pool.senior.total_shares,
+        ),
+        TrancheClass::Junior => (
+            pool.junior.deposited + pool.junior.earned - pool.junior.losses,
+            pool.junior.total_shares,
+        ),
+    };
+
     match tranche {
         TrancheClass::Senior => {
             // Enforce senior advance rate: seniors can't exceed their configured
@@ -46,15 +58,12 @@ pub fn deposit(env: &Env, investor: Address, token: Address, tranche: TrancheCla
 
     position.deposited += amount;
 
-    let (tranche_accounting, share_token) = match tranche {
-        TrancheClass::Senior => (&pool.senior, pool.senior_share_token.clone()),
-        TrancheClass::Junior => (&pool.junior, pool.junior_share_token.clone()),
+    let share_token = match tranche {
+        TrancheClass::Senior => pool.senior_share_token.clone(),
+        TrancheClass::Junior => pool.junior_share_token.clone(),
     };
 
-    let pool_value = tranche_accounting.deposited
-        + tranche_accounting.earned
-        - tranche_accounting.losses;
-    let shares_to_mint = calculate_shares_to_mint(amount, pool_value, tranche_accounting.total_shares);
+    let shares_to_mint = calculate_shares_to_mint(amount, pre_deposit_value, pre_total_shares);
     position.shares += shares_to_mint;
 
     match tranche {
