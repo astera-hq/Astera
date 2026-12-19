@@ -354,19 +354,28 @@ fn bump_instance(env: &Env) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
-// #1364: extend the listing-map TTL after every write so open order book
-// entries cannot be archived while a counterparty still believes them live.
-fn extend_listing_ttl(env: &Env) {
-    env.storage()
-        .persistent()
-        .extend_ttl(&LISTING_DATA, LISTING_TTL, LISTING_TTL);
+fn listing_key(id: u64) -> (Symbol, u64) {
+    (LISTING_DATA, id)
 }
 
-// #1364: same as above for the order map (orders + fill state).
-fn extend_order_ttl(env: &Env) {
-    env.storage()
-        .persistent()
-        .extend_ttl(&ORDER_DATA, ORDER_TTL, ORDER_TTL);
+fn order_key(id: u64) -> (Symbol, u64) {
+    (ORDER_DATA, id)
+}
+
+// Extend TTL for a single listing record.
+fn extend_listing_ttl(env: &Env, listing_id: u64) {
+    let key = listing_key(listing_id);
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().extend_ttl(&key, LISTING_TTL, LISTING_TTL);
+    }
+}
+
+// Extend TTL for a single order record.
+fn extend_order_ttl(env: &Env, order_id: u64) {
+    let key = order_key(order_id);
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().extend_ttl(&key, ORDER_TTL, ORDER_TTL);
+    }
 }
 
 /// Combines an invoice id and listing kind into a single order-book key —
@@ -389,32 +398,33 @@ fn book_side_symbol(side: &OrderSide) -> Symbol {
 }
 
 fn load_order(env: &Env, order_id: u64) -> Option<Order> {
-    let all: Map<u64, Order> = env
-        .storage()
-        .persistent()
-        .get(&ORDER_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.get(order_id)
+    let key = order_key(order_id);
+    let order: Option<Order> = env.storage().persistent().get(&key);
+    if order.is_some() {
+        extend_order_ttl(env, order_id);
+    }
+    order
 }
 
 fn load_listing(env: &Env, listing_id: u64) -> Option<Listing> {
-    let all: Map<u64, Listing> = env
-        .storage()
-        .persistent()
-        .get(&LISTING_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.get(listing_id)
+    let key = listing_key(listing_id);
+    let listing: Option<Listing> = env.storage().persistent().get(&key);
+    if listing.is_some() {
+        extend_listing_ttl(env, listing_id);
+    }
+    listing
 }
 
 fn save_order(env: &Env, order: &Order) {
-    let mut all: Map<u64, Order> = env
-        .storage()
-        .persistent()
-        .get(&ORDER_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.set(order.order_id, order.clone());
-    env.storage().persistent().set(&ORDER_DATA, &all);
-    extend_order_ttl(env);
+    let key = order_key(order.order_id);
+    env.storage().persistent().set(&key, order);
+    extend_order_ttl(env, order.order_id);
+}
+
+fn save_listing(env: &Env, listing: &Listing) {
+    let key = listing_key(listing.listing_id);
+    env.storage().persistent().set(&key, listing);
+    extend_listing_ttl(env, listing.listing_id);
 }
 
 /// How much of `owner`'s `owned_amount_or_bps` position in `invoice_id` /
@@ -448,7 +458,7 @@ fn available_commitment_capacity(
 
     let invoice_map: Map<u64, Vec<u64>> = env
         .storage()
-        .instance()
+        .persistent()
         .get(&LISTING_IDS_INV)
         .unwrap_or_else(|| Map::new(env));
     let listing_ids = invoice_map.get(invoice_id).unwrap_or_else(|| Vec::new(env));
@@ -942,7 +952,7 @@ impl SecondaryMarket {
         // Enforce per-invoice listing cap to bound iteration gas.
         let mut inv_map: Map<u64, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_INV)
             .unwrap_or_else(|| Map::new(&env));
         let existing: Vec<u64> = inv_map.get(invoice_id).unwrap_or_else(|| Vec::new(&env));
@@ -971,24 +981,17 @@ impl SecondaryMarket {
             status: ListingStatus::Open,
         };
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .unwrap_or_else(|| Map::new(&env));
-        all_listings.set(listing_id, listing);
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         let mut updated_inv = existing;
         updated_inv.push_back(listing_id);
         inv_map.set(invoice_id, updated_inv);
-        env.storage().instance().set(&LISTING_IDS_INV, &inv_map);
+        env.storage().persistent().set(&LISTING_IDS_INV, &inv_map);
 
         let mut sel_map: Map<Address, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_SELLER)
             .unwrap_or_else(|| Map::new(&env));
         let mut seller_vec: Vec<u64> = sel_map
@@ -996,7 +999,7 @@ impl SecondaryMarket {
             .unwrap_or_else(|| Vec::new(&env));
         seller_vec.push_back(listing_id);
         sel_map.set(seller.clone(), seller_vec);
-        env.storage().instance().set(&LISTING_IDS_SELLER, &sel_map);
+        env.storage().persistent().set(&LISTING_IDS_SELLER, &sel_map);
 
         env.events().publish(
             (EVT, symbol_short!("lst_open")),
@@ -1010,14 +1013,7 @@ impl SecondaryMarket {
         seller.require_auth();
         require_not_paused(&env);
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .ok_or(MarketError::ListingNotFound)?;
-        let mut listing: Listing = all_listings
-            .get(listing_id)
-            .ok_or(MarketError::ListingNotFound)?;
+        let mut listing = load_listing(&env, listing_id).ok_or(MarketError::ListingNotFound)?;
 
         if listing.seller != seller {
             return Err(MarketError::ListingNotSeller);
@@ -1027,9 +1023,7 @@ impl SecondaryMarket {
         }
 
         listing.status = ListingStatus::Cancelled;
-        all_listings.set(listing_id, listing.clone());
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         env.events().publish(
@@ -1048,14 +1042,7 @@ impl SecondaryMarket {
 
         non_reentrant_start(&env);
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .ok_or(MarketError::ListingNotFound)?;
-        let mut listing: Listing = all_listings
-            .get(listing_id)
-            .ok_or(MarketError::ListingNotFound)?;
+        let mut listing = load_listing(&env, listing_id).ok_or(MarketError::ListingNotFound)?;
 
         if listing.status != ListingStatus::Open {
             return Err(MarketError::ListingNotOpen);
@@ -1099,9 +1086,7 @@ impl SecondaryMarket {
         }
 
         listing.status = ListingStatus::Filled;
-        all_listings.set(listing_id, listing.clone());
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         non_reentrant_end(&env);
@@ -1121,19 +1106,14 @@ impl SecondaryMarket {
 
     /// Read a single listing by ID. Returns `None` if not found.
     pub fn get_listing(env: Env, listing_id: u64) -> Option<Listing> {
-        let all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .unwrap_or_else(|| Map::new(&env));
-        all_listings.get(listing_id)
+        load_listing(&env, listing_id)
     }
 
     /// List all listing IDs for a given invoice (open and closed).
     pub fn list_listings_for_invoice(env: Env, invoice_id: u64) -> Vec<u64> {
         let inv_listings: Map<u64, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_INV)
             .unwrap_or_else(|| Map::new(&env));
         inv_listings
@@ -1145,7 +1125,7 @@ impl SecondaryMarket {
     pub fn list_listings_for_investor(env: Env, seller: Address) -> Vec<u64> {
         let sel_listings: Map<Address, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_SELLER)
             .unwrap_or_else(|| Map::new(&env));
         sel_listings.get(seller).unwrap_or_else(|| Vec::new(&env))
