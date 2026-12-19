@@ -3593,6 +3593,13 @@ impl InvoiceContract {
         )
     }
 
+    /// Returns the authoritative verification hash for an invoice so the oracle
+    /// registry can open rounds without trusting caller-supplied hashes.
+    pub fn get_invoice_verification_hash(env: Env, id: u64) -> String {
+        let invoice = load_invoice(&env, id);
+        invoice.verification_hash
+    }
+
     pub fn get_funded_amount(env: Env, id: u64) -> i128 {
         let invoice = load_invoice(&env, id);
         invoice.funded_amount

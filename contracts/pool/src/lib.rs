@@ -526,6 +526,8 @@ pub struct ListingSettlement {
     pub is_co_funding: bool,
     pub amount_or_bps: u64,
     pub price: i128,
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
 }
 
 #[contracttype]
@@ -8949,6 +8951,8 @@ impl FundingPool {
             is_co_funding,
             amount_or_bps,
             price,
+            fee_bps,
+            treasury,
         } = settlement;
         market.require_auth();
         let authorized_market: Address = env
@@ -9106,16 +9110,57 @@ impl FundingPool {
             // + mint by the pool, which administers the share token), after
             // settling both sides' accrued yield (#1621), and keep the
             // pool-internal `available` bookkeeping in the same share units.
+            if fee_bps > 100 {
+                return Err(PoolError::InvalidAmount);
+            }
+            let fee_shares = price_shares
+                .checked_mul(fee_bps as i128)
+                .and_then(|v| v.checked_div(10_000))
+                .ok_or(PoolError::AmountOverflow)?;
+            let seller_shares = price_shares
+                .checked_sub(fee_shares)
+                .ok_or(PoolError::AmountOverflow)?;
+            let treasury_addr = if fee_shares > 0 {
+                Some(treasury.ok_or(PoolError::InvalidAmount)?)
+            } else {
+                treasury
+            };
+
             settle_yield(&env, &buyer, &token, tt.reward_per_share, -price_shares)?;
-            settle_yield(&env, &seller, &token, tt.reward_per_share, price_shares)?;
+            settle_yield(&env, &seller, &token, tt.reward_per_share, seller_shares)?;
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                settle_yield(&env, &fee_recipient, &token, tt.reward_per_share, fee_shares)?;
+            }
+
             let mut burn_args = Vec::new(&env);
             burn_args.push_back(buyer.clone().into_val(&env));
             burn_args.push_back(price_shares.into_val(&env));
             let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "burn"), burn_args);
-            let mut mint_args = Vec::new(&env);
-            mint_args.push_back(seller.clone().into_val(&env));
-            mint_args.push_back(price_shares.into_val(&env));
-            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_args);
+
+            let mut mint_seller_args = Vec::new(&env);
+            mint_seller_args.push_back(seller.clone().into_val(&env));
+            mint_seller_args.push_back(seller_shares.into_val(&env));
+            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_seller_args);
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                let mut mint_fee_args = Vec::new(&env);
+                mint_fee_args.push_back(fee_recipient.clone().into_val(&env));
+                mint_fee_args.push_back(fee_shares.into_val(&env));
+                let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_fee_args);
+
+                let treasury_pos_key = DataKey::InvestorPosition(fee_recipient.clone(), token.clone());
+                let mut treasury_pos: InvestorPosition = env
+                    .storage()
+                    .persistent()
+                    .get(&treasury_pos_key)
+                    .unwrap_or_default();
+                treasury_pos.available = treasury_pos
+                    .available
+                    .checked_add(fee_shares)
+                    .ok_or(PoolError::AmountOverflow)?;
+                env.storage().persistent().set(&treasury_pos_key, &treasury_pos);
+            }
 
             buyer_pos.available = buyer_pos
                 .available
@@ -9125,13 +9170,13 @@ impl FundingPool {
 
             seller_pos.available = seller_pos
                 .available
-                .checked_add(price_shares)
+                .checked_add(seller_shares)
                 .ok_or(PoolError::AmountOverflow)?;
             env.storage().persistent().set(&seller_pos_key, &seller_pos);
 
             env.events().publish(
                 (EVT, symbol_short!("mkt_stl")),
-                (invoice_id, seller.clone(), buyer.clone(), price),
+                (invoice_id, seller.clone(), buyer.clone(), price, fee_shares),
             );
             Ok(())
         })
