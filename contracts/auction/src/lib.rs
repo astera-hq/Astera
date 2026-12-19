@@ -255,6 +255,7 @@ pub enum AuctionError {
     UnauthorizedSettlement = 36,
     TooManyBids = 37,
     InvestorNotEligible = 38,
+    AuctionHasBids = 39,
 }
 
 // ── Clearing Algorithm (pure function) ────────────────────────────────────────
@@ -928,6 +929,7 @@ impl AuctionContract {
     }
 
     /// Permissionless expiry handler: if no bids after duration, mark as cancelled.
+    /// Auctions with any placed bid must be settled instead of expired.
     pub fn expire_invoice_auction(
         env: Env,
         caller: Address,
@@ -945,6 +947,9 @@ impl AuctionContract {
         let now = env.ledger().timestamp();
         if now <= auction.opened_at.saturating_add(auction.duration_secs) {
             return Err(AuctionError::AuctionNotExpired);
+        }
+        if auction.winning_bid.is_some() {
+            return Err(AuctionError::AuctionHasBids);
         }
 
         auction.status = AuctionStatus::Cancelled;
@@ -1607,6 +1612,23 @@ mod tests {
         assert_eq!(winner, best);
         let auction = client.get_invoice_auction(&auction_id).unwrap();
         assert_eq!(auction.winning_discount_bps, Some(200));
+    }
+
+    #[test]
+    fn test_expire_invoice_auction_with_bid_fails() {
+        let env = test_env();
+        let (client, _pool, token_id, caller) = setup_invoice_auction(&env);
+        let sme = Address::generate(&env);
+        let investor = Address::generate(&env);
+        mint(&env, &token_id, &investor, 100);
+        let auction_id =
+            client.open_invoice_auction(&caller, &1u64, &sme, &token_id, &1_000i128, &500u32, &3_600u64);
+
+        client.place_bid(&investor, &auction_id, &10i128, &200u32);
+        env.ledger().with_mut(|l| l.timestamp += 3_601);
+
+        let result = client.try_expire_invoice_auction(&caller, &auction_id);
+        assert_eq!(result, Err(Ok(AuctionError::AuctionHasBids)));
     }
 
     // #1036: collateral-liquidation Dutch auction
