@@ -261,6 +261,8 @@ const COMPLETED_INVOICE_TTL: u32 = LEDGERS_PER_DAY * 365 * 5;
 // seizure) so auditors and the SME have time to verify the record exists,
 // covering the post-settlement audit/dispute window.
 const SETTLEMENT_COLLATERAL_TTL: u32 = LEDGERS_PER_DAY * 90;
+/// TTL for per-investor persistent state so passive positions survive across ledgers.
+const INVESTOR_DATA_TTL: u32 = LEDGERS_PER_DAY * 365;
 // #1628: how long collateral must sit against an invoice that is still
 // fundable before its depositor may withdraw it. Cancelled and expired
 // invoices can be withdrawn immediately.
@@ -977,11 +979,13 @@ fn require_kyc_approved(env: &Env, investor: &Address) -> PoolResult<()> {
         .get(&DataKey::KycRequired)
         .unwrap_or(false);
     if kyc_required {
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         let status: KycStatus = env
             .storage()
             .persistent()
-            .get(&DataKey::InvestorKyc(investor.clone()))
+            .get(&kyc_key)
             .unwrap_or(KycStatus::NotRequested);
+        extend_investor_ttl(env, &kyc_key);
         match status {
             KycStatus::Approved => {}
             KycStatus::NotRequested => return Err(PoolError::KycNotRequested),
@@ -1000,6 +1004,14 @@ fn set_funded_invoice_ttl(env: &Env, invoice_id: u64, is_completed: bool) {
     let key = DataKey::FundedInvoice(invoice_id);
     if env.storage().persistent().has(&key) {
         env.storage().persistent().extend_ttl(&key, ttl, ttl);
+    }
+}
+
+fn extend_investor_ttl(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, INVESTOR_DATA_TTL, INVESTOR_DATA_TTL);
     }
 }
 
@@ -1219,6 +1231,7 @@ fn update_investor_available(
     let pos_key = DataKey::InvestorPosition(investor.clone(), token.clone());
     let mut position: InvestorPosition =
         env.storage().persistent().get(&pos_key).unwrap_or_default();
+    extend_investor_ttl(env, &pos_key);
 
     if delta >= 0 {
         position.available = position
@@ -1235,6 +1248,7 @@ fn update_investor_available(
     }
 
     env.storage().persistent().set(&pos_key, &position);
+    extend_investor_ttl(env, &pos_key);
     Ok(())
 }
 
@@ -1299,18 +1313,18 @@ fn accrue_yield(
     token: &Address,
     reward_per_share: i128,
 ) -> PoolResult<YieldAccount> {
+    let snap_key = DataKey::InvestorRewardSnapshot(investor.clone(), token.clone());
     let snapshot: Option<i128> = env
         .storage()
         .persistent()
-        .get(&DataKey::InvestorRewardSnapshot(
-            investor.clone(),
-            token.clone(),
-        ));
+        .get(&snap_key);
+    extend_investor_ttl(env, &snap_key);
     let current = share_balance_of(env, token, investor)?;
+    let ykey = YieldKey::Account(investor.clone(), token.clone());
     let mut account: YieldAccount = match env
         .storage()
         .persistent()
-        .get(&YieldKey::Account(investor.clone(), token.clone()))
+        .get(&ykey)
     {
         Some(account) => account,
         // Holder that claimed under the old snapshot-only model: their
@@ -1320,6 +1334,7 @@ fn accrue_yield(
             pending: 0,
         },
     };
+    extend_investor_ttl(env, &ykey);
     let last_rps = snapshot.unwrap_or(reward_per_share);
     let eligible = account.recorded_shares.min(current).max(0);
     if eligible > 0 && reward_per_share > last_rps {
@@ -1344,13 +1359,14 @@ fn store_yield_account(
     reward_per_share: i128,
     account: &YieldAccount,
 ) {
-    env.storage().persistent().set(
-        &DataKey::InvestorRewardSnapshot(investor.clone(), token.clone()),
-        &reward_per_share,
-    );
+    let snap_key = DataKey::InvestorRewardSnapshot(investor.clone(), token.clone());
+    env.storage().persistent().set(&snap_key, &reward_per_share);
+    extend_investor_ttl(env, &snap_key);
+    let ykey = YieldKey::Account(investor.clone(), token.clone());
     env.storage()
         .persistent()
-        .set(&YieldKey::Account(investor.clone(), token.clone()), account);
+        .set(&ykey, account);
+    extend_investor_ttl(env, &ykey);
 }
 
 /// #1621: settles accrued yield into the holder's pending balance and
@@ -2821,6 +2837,7 @@ impl FundingPool {
             .persistent()
             .get(&investor_pos_key)
             .unwrap_or_default();
+        extend_investor_ttl(&env, &investor_pos_key);
 
         // Normalise deposit amount to USDC equivalent using stored exchange rate
         let rate_bps: u32 = env
@@ -2904,6 +2921,7 @@ impl FundingPool {
         env.storage()
             .persistent()
             .set(&investor_pos_key, &investor_position);
+        extend_investor_ttl(&env, &investor_pos_key);
 
         // Transfer deposited stablecoin LAST - interaction.
         let token_client = token::Client::new(&env, &token);
@@ -2974,14 +2992,13 @@ impl FundingPool {
         // #1647: no admin exemption — limits apply to every LP, including the
         // admin's own position. Emergency exits go through propose_operation.
         if config.withdrawal_cooldown_secs > 0 {
+            let last_key = DataKey::LastWithdrawalTime(investor.clone(), token.clone());
             let last: u64 = env
                 .storage()
                 .persistent()
-                .get(&DataKey::LastWithdrawalTime(
-                    investor.clone(),
-                    token.clone(),
-                ))
+                .get(&last_key)
                 .unwrap_or(0);
+            extend_investor_ttl(&env, &last_key);
             if now < last.saturating_add(config.withdrawal_cooldown_secs) {
                 return Err(PoolError::WithdrawalCooldownActive);
             }
@@ -3066,10 +3083,9 @@ impl FundingPool {
 
         // #244: record withdrawal timestamp
         if config.withdrawal_cooldown_secs > 0 {
-            env.storage().persistent().set(
-                &DataKey::LastWithdrawalTime(investor.clone(), token.clone()),
-                &now,
-            );
+            let last_key = DataKey::LastWithdrawalTime(investor.clone(), token.clone());
+            env.storage().persistent().set(&last_key, &now);
+            extend_investor_ttl(&env, &last_key);
         }
 
         // #532: verify pool has sufficient token balance before transfer
@@ -5982,9 +5998,11 @@ impl FundingPool {
         } else {
             KycStatus::Rejected
         };
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::InvestorKyc(investor.clone()), &status);
+            .set(&kyc_key, &status);
+        extend_investor_ttl(&env, &kyc_key);
         env.events().publish(
             (EVT, symbol_short!("ac_kycset")),
             (access_control, investor, approved),
@@ -8116,33 +8134,38 @@ impl FundingPool {
         invoice_contract: Address,
         invoice_id: u64,
         new_due_date: u64,
-    ) {
+    ) -> Result<(), PoolError> {
         invoice_contract.require_auth();
         bump_instance(&env);
 
         Self::non_reentrant_start(&env);
 
-        let config: PoolConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::Config)
-            .expect("not initialized");
+        let config: PoolConfig = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::non_reentrant_end(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
         if invoice_contract != config.invoice_contract {
             Self::non_reentrant_end(&env);
-            panic_with_error!(&env, PoolError::Unauthorized);
+            return Err(PoolError::Unauthorized);
         }
 
-        let mut record: FundedInvoice = env
+        let mut record: FundedInvoice = match env
             .storage()
             .persistent()
             .get(&DataKey::FundedInvoice(invoice_id))
-            .unwrap_or_else(|| {
+        {
+            Some(r) => r,
+            None => {
                 Self::non_reentrant_end(&env);
-                panic_with_error!(&env, PoolError::InvoiceNotFound)
-            });
+                return Err(PoolError::InvoiceNotFound);
+            }
+        };
         if new_due_date <= record.due_date {
             Self::non_reentrant_end(&env);
-            panic_with_error!(&env, PoolError::InvalidAmount);
+            return Err(PoolError::InvalidAmount);
         }
 
         let old_due_date = record.due_date;
@@ -8161,6 +8184,7 @@ impl FundingPool {
                 env.ledger().timestamp(),
             ),
         );
+        Ok(())
     }
 
     fn require_admin(env: &Env, admin: &Address) -> PoolResult<()> {
@@ -8484,9 +8508,11 @@ impl FundingPool {
         } else {
             KycStatus::Rejected
         };
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::InvestorKyc(investor.clone()), &status);
+            .set(&kyc_key, &status);
+        extend_investor_ttl(&env, &kyc_key);
         env.events()
             .publish((EVT, symbol_short!("kyc_set")), (admin, investor, approved));
         Ok(())
