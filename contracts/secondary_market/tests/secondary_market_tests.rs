@@ -596,3 +596,68 @@ fn test_get_listing_nonexistent_returns_none() {
     let (_pool_client, market_client, _admin, _usdc) = setup(&env);
     assert!(market_client.get_listing(&9999u64).is_none());
 }
+
+#[test]
+fn test_trade_fee_zero_capped_and_amount_on_fill() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (pool_client, market_client, admin, usdc) = setup(&env);
+    let (invoice_id, seller) = setup_filled_cofund_round(&env, &pool_client, &admin, &usdc);
+
+    // capped fee rejected
+    let too_high = market_client.try_propose_trade_fee_bps(&admin, &101u32);
+    assert!(too_high.is_err());
+
+    // set capped fee (100 bps = 1%) through timelock
+    let treasury = Address::generate(&env);
+    market_client.set_treasury(&admin, &treasury);
+    market_client.propose_trade_fee_bps(&admin, &100u32);
+    // before timelock
+    let early = market_client.try_execute_trade_fee_bps(&admin);
+    assert!(early.is_err());
+    env.ledger().with_mut(|l| l.timestamp += 24 * 60 * 60);
+    let applied = market_client.execute_trade_fee_bps(&admin);
+    assert_eq!(applied, 100u32);
+    assert_eq!(market_client.get_trade_fee_bps(), 100u32);
+
+    let seller_bps = pool_client.get_co_fund_share(&invoice_id, &seller);
+    let price = 1_000i128;
+    let listing_id = market_client.list_position(
+        &seller,
+        &invoice_id,
+        &ListingKind::CoFunding,
+        &(seller_bps as u64),
+        &price,
+    );
+
+    let buyer = Address::generate(&env);
+    mint(&env, &usdc, &buyer, 2_000);
+    pool_client.deposit(&buyer, &usdc, &2_000i128, &None);
+    let buyer_before = available_of(&env, &pool_client.address, &buyer, &usdc);
+    let seller_before = available_of(&env, &pool_client.address, &seller, &usdc);
+    let treasury_before = available_of(&env, &pool_client.address, &treasury, &usdc);
+
+    market_client.buy_listing(&buyer, &listing_id);
+
+    let fee = 10i128; // 1% of 1000
+    let buyer_after = available_of(&env, &pool_client.address, &buyer, &usdc);
+    let seller_after = available_of(&env, &pool_client.address, &seller, &usdc);
+    let treasury_after = available_of(&env, &pool_client.address, &treasury, &usdc);
+    assert_eq!(buyer_after, buyer_before - price);
+    assert_eq!(seller_after, seller_before + (price - fee));
+    assert_eq!(treasury_after, treasury_before + fee);
+
+    // zero fee case
+    let (pool2, market2, admin2, usdc2) = setup(&env);
+    let (invoice2, seller2) = setup_filled_cofund_round(&env, &pool2, &admin2, &usdc2);
+    assert_eq!(market2.get_trade_fee_bps(), 0u32);
+    let bps2 = pool2.get_co_fund_share(&invoice2, &seller2);
+    let listing2 = market2.list_position(&seller2, &invoice2, &ListingKind::CoFunding, &(bps2 as u64), &500i128);
+    let buyer2 = Address::generate(&env);
+    mint(&env, &usdc2, &buyer2, 2_000);
+    pool2.deposit(&buyer2, &usdc2, &2_000i128, &None);
+    let seller2_before = available_of(&env, &pool2.address, &seller2, &usdc2);
+    market2.buy_listing(&buyer2, &listing2);
+    let seller2_after = available_of(&env, &pool2.address, &seller2, &usdc2);
+    assert_eq!(seller2_after, seller2_before + 500);
+}

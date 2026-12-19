@@ -54,6 +54,18 @@ impl DummyInvoice {
             .set(&Symbol::new(&env, "amount"), &amount);
     }
 
+    pub fn set_verification_hash(env: Env, hash: String) {
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "hash"), &hash);
+    }
+
+    pub fn set_verification_hash_for(env: Env, id: u64, hash: String) {
+        env.storage()
+            .persistent()
+            .set(&id, &hash);
+    }
+
     pub fn get_invoice_verification_state(env: Env, _id: u64) -> (bool, i128) {
         let awaiting: bool = env
             .storage()
@@ -66,6 +78,16 @@ impl DummyInvoice {
             .get(&Symbol::new(&env, "amount"))
             .unwrap_or(0);
         (awaiting, amount)
+    }
+
+    pub fn get_invoice_verification_hash(env: Env, id: u64) -> String {
+        if let Some(hash) = env.storage().persistent().get::<u64, String>(&id) {
+            return hash;
+        }
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "hash"))
+            .unwrap_or_else(|| String::from_str(&env, "h1"))
     }
 }
 

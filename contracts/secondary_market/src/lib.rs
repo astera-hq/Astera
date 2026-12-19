@@ -91,6 +91,8 @@ struct PoolListingSettlement {
     pub is_co_funding: bool,
     pub amount_or_bps: u64,
     pub price: i128,
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
 }
 
 const SECS_PER_DAY: u64 = 86_400;
@@ -137,6 +139,10 @@ pub enum MarketError {
     InvalidExpiry = 15,
     /// A reentrancy guard is already held; the entrypoint is being re-entered.
     Reentrancy = 16,
+    InvalidFeeBps = 17,
+    NoPendingFeeBps = 18,
+    FeeBpsTimelockNotExpired = 19,
+    TreasuryNotConfigured = 20,
 }
 
 #[contracttype]
@@ -280,6 +286,10 @@ pub enum DataKey {
     Initialized,
     Paused,
     ReentrancyGuard,
+    TradeFeeBps,
+    Treasury,
+    ProposedTradeFeeBps,
+    FeeBpsScheduledAt,
 }
 
 const LISTING_DATA: Symbol = symbol_short!("lst_data");
@@ -307,6 +317,8 @@ const MAX_MATCHES_PER_CALL: u32 = 10;
 // 7-decimal stroop convention) so fill prices for partial quantities don't
 // need fractional arithmetic.
 const PRICE_SCALE: i128 = 10_000_000;
+const MAX_TRADE_FEE_BPS: u32 = 100;
+const FEE_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 fn require_not_paused(env: &Env) {
     if env
@@ -573,6 +585,8 @@ fn settle_fill(
     is_co_funding: bool,
     amount_or_bps: u64,
     price: i128,
+    fee_bps: u32,
+    treasury: Option<Address>,
 ) -> bool {
     non_reentrant_start(env);
     let settlement = PoolListingSettlement {
@@ -582,6 +596,8 @@ fn settle_fill(
         is_co_funding,
         amount_or_bps,
         price,
+        fee_bps,
+        treasury,
     };
     let args = Vec::from_array(
         env,
@@ -719,6 +735,19 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
             break;
         };
 
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0);
+        let treasury: Option<Address> = env.storage().instance().get(&DataKey::Treasury);
+        if fee_bps > 0 && treasury.is_none() {
+            break;
+        }
+        let fee = total_price
+            .checked_mul(fee_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .unwrap_or(-1);
+        if fee < 0 {
+            break;
+        }
+
         let settled = settle_fill(
             env,
             pool_id,
@@ -728,6 +757,8 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
             taker.kind == ListingKind::CoFunding,
             fill_qty,
             total_price,
+            fee_bps,
+            treasury.clone(),
         );
         if !settled {
             break;
@@ -755,6 +786,7 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
                 seller,
                 fill_qty,
                 total_price,
+                fee,
             ),
         );
     }
@@ -845,6 +877,85 @@ impl SecondaryMarket {
         env.storage().instance().set(&DataKey::Paused, &false);
         bump_instance(&env);
         Ok(())
+    }
+
+    pub fn set_treasury(env: Env, admin: Address, treasury: Address) -> Result<(), MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("treasury")), (admin, treasury));
+        Ok(())
+    }
+
+    pub fn propose_trade_fee_bps(env: Env, admin: Address, fee_bps: u32) -> Result<(), MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        if fee_bps > MAX_TRADE_FEE_BPS {
+            return Err(MarketError::InvalidFeeBps);
+        }
+        env.storage().instance().set(&DataKey::ProposedTradeFeeBps, &fee_bps);
+        env.storage().instance().set(&DataKey::FeeBpsScheduledAt, &env.ledger().timestamp());
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("fee_prop")), (admin, fee_bps));
+        Ok(())
+    }
+
+    pub fn execute_trade_fee_bps(env: Env, admin: Address) -> Result<u32, MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        let proposed: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedTradeFeeBps)
+            .ok_or(MarketError::NoPendingFeeBps)?;
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeBpsScheduledAt)
+            .ok_or(MarketError::NoPendingFeeBps)?;
+        let now = env.ledger().timestamp();
+        if now < scheduled_at.saturating_add(FEE_TIMELOCK_SECS) {
+            return Err(MarketError::FeeBpsTimelockNotExpired);
+        }
+        if proposed > MAX_TRADE_FEE_BPS {
+            return Err(MarketError::InvalidFeeBps);
+        }
+        env.storage().instance().set(&DataKey::TradeFeeBps, &proposed);
+        env.storage().instance().remove(&DataKey::ProposedTradeFeeBps);
+        env.storage().instance().remove(&DataKey::FeeBpsScheduledAt);
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("fee_set")), (admin, proposed));
+        Ok(proposed)
+    }
+
+    pub fn get_trade_fee_bps(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0)
+    }
+
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Treasury)
     }
 
     pub fn get_pool_contract(env: Env) -> Option<Address> {
@@ -1070,6 +1181,18 @@ impl SecondaryMarket {
             .get(&DataKey::PoolContract)
             .ok_or(MarketError::NotInitialized)?;
 
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0);
+        let treasury: Option<Address> = env.storage().instance().get(&DataKey::Treasury);
+        if fee_bps > 0 && treasury.is_none() {
+            non_reentrant_end(&env);
+            return Err(MarketError::TreasuryNotConfigured);
+        }
+        let fee = listing
+            .price
+            .checked_mul(fee_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .ok_or(MarketError::InvalidAmount)?;
+
         let settlement = PoolListingSettlement {
             buyer: buyer.clone(),
             seller: listing.seller.clone(),
@@ -1077,6 +1200,8 @@ impl SecondaryMarket {
             is_co_funding: listing.kind == ListingKind::CoFunding,
             amount_or_bps: listing.amount_or_bps,
             price: listing.price,
+            fee_bps,
+            treasury: treasury.clone(),
         };
         let args = Vec::from_array(
             &env,
@@ -1114,6 +1239,7 @@ impl SecondaryMarket {
                 listing.seller,
                 buyer,
                 listing.price,
+                fee,
             ),
         );
         Ok(())

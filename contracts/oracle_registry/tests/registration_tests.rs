@@ -30,6 +30,10 @@ impl DummyInvoice {
     pub fn get_invoice_verification_state(_env: Env, _id: u64) -> (bool, i128) {
         (true, 0)
     }
+
+    pub fn get_invoice_verification_hash(env: Env, _id: u64) -> String {
+        String::from_str(&env, "hash")
+    }
 }
 
 fn setup(env: &Env) -> (OracleRegistryContractClient<'_>, Address, Address, i128) {

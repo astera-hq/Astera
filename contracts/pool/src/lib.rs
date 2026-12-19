@@ -526,6 +526,8 @@ pub struct ListingSettlement {
     pub is_co_funding: bool,
     pub amount_or_bps: u64,
     pub price: i128,
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
 }
 
 #[contracttype]
@@ -1636,26 +1638,6 @@ fn get_token_config(env: &Env, token: &Address) -> PoolResult<TokenConfig> {
         .ok_or(PoolError::StorageCorrupted)
 }
 
-fn normalize_to_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, divide down
-        amount / (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, multiply up
-        amount * (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
-fn denormalize_from_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, multiply up
-        amount * (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, divide down
-        amount / (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
 fn get_credit_score_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::CreditScoreContract)
 }
@@ -1668,42 +1650,80 @@ fn fee_tier_matches(tier: &FeeTier, principal: i128, score: u32) -> bool {
     principal >= tier.min_amount && principal <= tier.max_amount && score >= tier.min_credit_score
 }
 
+fn fee_tiers_overlap(a: &FeeTier, b: &FeeTier) -> bool {
+    a.min_amount <= b.max_amount && b.min_amount <= a.max_amount
+}
+
+fn validate_fee_tier_set(
+    env: &Env,
+    tier_ids: &Vec<u32>,
+    candidate_id: u32,
+    candidate: &FeeTier,
+) -> PoolResult<()> {
+    let mut prev: Option<FeeTier> = None;
+    for i in 0..tier_ids.len() {
+        let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+        if tier_id == candidate_id {
+            continue;
+        }
+        let tier: FeeTier = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeTier(tier_id))
+            .ok_or(PoolError::StorageCorrupted)?;
+        if tier.min_amount > tier.max_amount || tier.fee_bps > BPS_DENOM {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        if let Some(ref p) = prev {
+            if tier.min_amount < p.min_amount
+                || (tier.min_amount == p.min_amount && tier.min_credit_score < p.min_credit_score)
+            {
+                return Err(PoolError::InvalidFeeTier);
+            }
+        }
+        if fee_tiers_overlap(candidate, &tier) {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        prev = Some(tier);
+    }
+    Ok(())
+}
+
 fn resolve_factoring_fee(
     env: &Env,
     config: &PoolConfig,
     principal: i128,
     sme: Address,
-    token: &Address,
+    _token: &Address,
 ) -> PoolResult<i128> {
     let mut fee_bps = config.factoring_fee_bps;
 
     if let Some(cs_contract) = get_credit_score_contract(env) {
         let credit_client = CreditScoreClient::new(env, &cs_contract);
-        let credit_data = credit_client.get_credit_score(&sme);
-        let tier_ids: Vec<u32> = env
-            .storage()
-            .instance()
-            .get(&DataKey::FeeTierIds)
-            .unwrap_or(Vec::new(env));
+        if let Ok(Ok(credit_data)) = credit_client.try_get_credit_score(&sme) {
+            let tier_ids: Vec<u32> = env
+                .storage()
+                .instance()
+                .get(&DataKey::FeeTierIds)
+                .unwrap_or(Vec::new(env));
 
-        for i in 0..tier_ids.len() {
-            let tier_id = tier_ids.get(i).expect("storage corrupted");
-            if let Some(tier) = env.storage().instance().get(&DataKey::FeeTier(tier_id)) {
+            for i in 0..tier_ids.len() {
+                let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+                let tier: FeeTier = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::FeeTier(tier_id))
+                    .ok_or(PoolError::StorageCorrupted)?;
                 if fee_tier_matches(&tier, principal, credit_data.score) {
                     fee_bps = tier.fee_bps;
                     break;
                 }
             }
         }
+        // On credit-score call failure, fall back to the configured default tier.
     }
 
-    // #367: Normalize principal to stroops for fee calculation
-    let token_config = get_token_config(env, token)?;
-    let normalized_principal = normalize_to_stroops(principal, token_config.decimals);
-    let normalized_fee = calculate_factoring_fee(normalized_principal, fee_bps)?;
-    // Denormalize fee back to token units
-    let fee = denormalize_from_stroops(normalized_fee, token_config.decimals);
-    Ok(fee)
+    calculate_factoring_fee(principal, fee_bps)
 }
 
 fn required_collateral(principal: i128, config: &CollateralConfig) -> i128 {
@@ -5429,12 +5449,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
@@ -6507,12 +6528,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
@@ -8949,6 +8971,8 @@ impl FundingPool {
             is_co_funding,
             amount_or_bps,
             price,
+            fee_bps,
+            treasury,
         } = settlement;
         market.require_auth();
         let authorized_market: Address = env
@@ -9106,16 +9130,57 @@ impl FundingPool {
             // + mint by the pool, which administers the share token), after
             // settling both sides' accrued yield (#1621), and keep the
             // pool-internal `available` bookkeeping in the same share units.
+            if fee_bps > 100 {
+                return Err(PoolError::InvalidAmount);
+            }
+            let fee_shares = price_shares
+                .checked_mul(fee_bps as i128)
+                .and_then(|v| v.checked_div(10_000))
+                .ok_or(PoolError::AmountOverflow)?;
+            let seller_shares = price_shares
+                .checked_sub(fee_shares)
+                .ok_or(PoolError::AmountOverflow)?;
+            let treasury_addr = if fee_shares > 0 {
+                Some(treasury.ok_or(PoolError::InvalidAmount)?)
+            } else {
+                treasury
+            };
+
             settle_yield(&env, &buyer, &token, tt.reward_per_share, -price_shares)?;
-            settle_yield(&env, &seller, &token, tt.reward_per_share, price_shares)?;
+            settle_yield(&env, &seller, &token, tt.reward_per_share, seller_shares)?;
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                settle_yield(&env, &fee_recipient, &token, tt.reward_per_share, fee_shares)?;
+            }
+
             let mut burn_args = Vec::new(&env);
             burn_args.push_back(buyer.clone().into_val(&env));
             burn_args.push_back(price_shares.into_val(&env));
             let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "burn"), burn_args);
-            let mut mint_args = Vec::new(&env);
-            mint_args.push_back(seller.clone().into_val(&env));
-            mint_args.push_back(price_shares.into_val(&env));
-            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_args);
+
+            let mut mint_seller_args = Vec::new(&env);
+            mint_seller_args.push_back(seller.clone().into_val(&env));
+            mint_seller_args.push_back(seller_shares.into_val(&env));
+            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_seller_args);
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                let mut mint_fee_args = Vec::new(&env);
+                mint_fee_args.push_back(fee_recipient.clone().into_val(&env));
+                mint_fee_args.push_back(fee_shares.into_val(&env));
+                let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_fee_args);
+
+                let treasury_pos_key = DataKey::InvestorPosition(fee_recipient.clone(), token.clone());
+                let mut treasury_pos: InvestorPosition = env
+                    .storage()
+                    .persistent()
+                    .get(&treasury_pos_key)
+                    .unwrap_or_default();
+                treasury_pos.available = treasury_pos
+                    .available
+                    .checked_add(fee_shares)
+                    .ok_or(PoolError::AmountOverflow)?;
+                env.storage().persistent().set(&treasury_pos_key, &treasury_pos);
+            }
 
             buyer_pos.available = buyer_pos
                 .available
@@ -9125,13 +9190,13 @@ impl FundingPool {
 
             seller_pos.available = seller_pos
                 .available
-                .checked_add(price_shares)
+                .checked_add(seller_shares)
                 .ok_or(PoolError::AmountOverflow)?;
             env.storage().persistent().set(&seller_pos_key, &seller_pos);
 
             env.events().publish(
                 (EVT, symbol_short!("mkt_stl")),
-                (invoice_id, seller.clone(), buyer.clone(), price),
+                (invoice_id, seller.clone(), buyer.clone(), price, fee_shares),
             );
             Ok(())
         })

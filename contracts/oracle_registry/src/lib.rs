@@ -37,6 +37,9 @@ pub trait InvoiceContract {
     /// registry can refuse to open a round for an invoice that isn't actually
     /// awaiting verification, and pick a value-appropriate quorum tier.
     fn get_invoice_verification_state(env: Env, id: u64) -> (bool, i128);
+
+    /// Returns the invoice's authoritative verification hash.
+    fn get_invoice_verification_hash(env: Env, id: u64) -> String;
 }
 
 // Pagination constants for oracle round history
@@ -195,6 +198,8 @@ pub enum DataKey {
     AccessControl,
     // #1038: governance contract address for governance-gated parameter changes
     Governance,
+    /// Accumulated slashed stake available for admin withdrawal when no treasury is configured.
+    SlashedBalance,
 }
 
 const EVT: Symbol = symbol_short!("ORACLE");
@@ -513,10 +518,14 @@ impl OracleRegistryContract {
                         .persistent()
                         .get::<DataKey, VerificationRound>(&DataKey::Round(invoice_id))
                     {
-                        if round.status == RoundStatus::Open
-                            && !round.votes.contains_key(operator.clone())
-                        {
-                            return Err(OracleRegistryError::DeregisterHasPendingVotes);
+                        if round.status == RoundStatus::Open {
+                            let is_eligible = round.eligible_oracles.contains(&operator);
+                            let has_voted = round.votes.contains_key(operator.clone());
+                            // Only block exit when this oracle is an eligible voter
+                            // for the round and has not yet cast its vote.
+                            if is_eligible && !has_voted {
+                                return Err(OracleRegistryError::DeregisterHasPendingVotes);
+                            }
                         }
                     }
                 }
@@ -633,6 +642,18 @@ impl OracleRegistryContract {
         if let Some(treasury) = config.treasury {
             let token_client = token::Client::new(env, &config.stake_token);
             token_client.transfer(&env.current_contract_address(), &treasury, &slash_amount);
+        } else {
+            let current: i128 = env
+                .storage()
+                .instance()
+                .get(&DataKey::SlashedBalance)
+                .unwrap_or(0);
+            let updated = current
+                .checked_add(slash_amount)
+                .ok_or(OracleRegistryError::InvalidAmount)?;
+            env.storage()
+                .instance()
+                .set(&DataKey::SlashedBalance, &updated);
         }
 
         env.events().publish(
@@ -664,6 +685,18 @@ impl OracleRegistryContract {
             return Err(OracleRegistryError::InvalidAmount);
         }
 
+        let slashed_balance: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::SlashedBalance)
+            .unwrap_or(0);
+        if amount > slashed_balance {
+            return Err(OracleRegistryError::InsufficientSlashedFunds);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::SlashedBalance, &(slashed_balance - amount));
+
         let token_client = token::Client::new(&env, &config.stake_token);
         token_client.transfer(&env.current_contract_address(), &recipient, &amount);
 
@@ -675,16 +708,15 @@ impl OracleRegistryContract {
     }
 
     /// Opens a stake-weighted verification round for `invoice_id`. Callable by
-    /// anyone once the invoice is in `AwaitingVerification` — the caller
-    /// supplies the invoice's verification hash so it can be cross-checked
-    /// against votes without the registry needing to read invoice storage
-    /// directly (registry and invoice reconcile by hash, not by direct state
-    /// coupling).
+    /// anyone once the invoice is in `AwaitingVerification`.
+    ///
+    /// The round's verification hash is read from the invoice contract so a
+    /// caller cannot poison a round with an arbitrary hash.
     pub fn open_verification_round(
         env: Env,
         caller: Address,
         invoice_id: u64,
-        oracle_hash: String,
+        _oracle_hash: String,
     ) -> Result<(), OracleRegistryError> {
         caller.require_auth();
         require_not_paused(&env);
@@ -712,6 +744,10 @@ impl OracleRegistryContract {
         if !awaiting_verification {
             return Err(OracleRegistryError::InvoiceNotAwaitingVerification);
         }
+        let oracle_hash = invoice_client
+            .try_get_invoice_verification_hash(&invoice_id)
+            .map_err(|_| OracleRegistryError::InvoiceCallFailed)?
+            .map_err(|_| OracleRegistryError::InvoiceCallFailed)?;
 
         let config = Self::load_config(&env)?;
         let ids: Vec<Address> = env
