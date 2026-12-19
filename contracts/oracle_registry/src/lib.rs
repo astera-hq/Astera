@@ -95,8 +95,9 @@ pub enum OracleRegistryError {
     InvalidPagination = 28,
     // #1675: oracle tried to vote on a round that opened before it was registered.
     OracleNotEligible = 29,
-    // Withdrawal exceeds funds actually slashed.
-    InsufficientSlashedFunds = 30,
+    SlashVoteNotFound = 30,
+    SlashRoundNotFinalized = 31,
+    SlashVoteNotContradictory = 32,
 }
 
 #[contracttype]
@@ -608,8 +609,22 @@ impl OracleRegistryContract {
         // #954: every slash must cite the specific verification round it's
         // punishing behavior from — otherwise a slash is an unaccountable
         // admin fiat with no on-chain trail to audit after the fact.
-        if !env.storage().persistent().has(&DataKey::Round(round_id)) {
-            return Err(OracleRegistryError::SlashRoundNotFound);
+        let round: VerificationRound = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Round(round_id))
+            .ok_or(OracleRegistryError::SlashRoundNotFound)?;
+        let vote = round
+            .votes
+            .get(operator.clone())
+            .ok_or(OracleRegistryError::SlashVoteNotFound)?;
+        let contradicts_outcome = match round.status {
+            RoundStatus::ConsensusApproved => !vote,
+            RoundStatus::ConsensusRejected => vote,
+            _ => return Err(OracleRegistryError::SlashRoundNotFinalized),
+        };
+        if !contradicts_outcome {
+            return Err(OracleRegistryError::SlashVoteNotContradictory);
         }
         let key = DataKey::Oracle(operator.clone());
         let mut info: OracleInfo = env
