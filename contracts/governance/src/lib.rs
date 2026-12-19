@@ -30,11 +30,36 @@ const DEFAULT_CRITICAL_QUORUM_BPS: u32 = 5_000;
 /// can no longer be executed, so a stale approval can't be enacted long after
 /// the conditions that justified it have changed.
 const MAX_PROPOSAL_PAGE_SIZE: u32 = 50;
+const PROPOSAL_TTL_THRESHOLD: u32 = LEDGERS_PER_DAY * 7;
+const PROPOSAL_TTL_AMOUNT: u32 = LEDGERS_PER_DAY * 30;
 
 fn bump_instance(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+fn set_proposal(env: &Env, proposal: &Proposal) {
+    let key = DataKey::Proposal(proposal.id);
+    env.storage().persistent().set(&key, proposal);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PROPOSAL_TTL_THRESHOLD, PROPOSAL_TTL_AMOUNT);
+}
+
+fn get_proposal_storage(env: &Env, proposal_id: u64) -> Option<Proposal> {
+    let key = DataKey::Proposal(proposal_id);
+    let proposal: Option<Proposal> = env.storage().persistent().get(&key);
+    if proposal.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PROPOSAL_TTL_THRESHOLD, PROPOSAL_TTL_AMOUNT);
+    }
+    proposal
+}
+
+fn remove_proposal(env: &Env, proposal_id: u64) {
+    env.storage().persistent().remove(&DataKey::Proposal(proposal_id));
 }
 
 #[contracttype]
@@ -654,9 +679,7 @@ impl Governance {
             pass_bps: config.pass_bps,
         };
 
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(id), &proposal);
+        set_proposal(&env, &proposal);
         env.storage().instance().set(&DataKey::ProposalCount, &id);
         env.events()
             .publish((EVT, symbol_short!("create")), (id, proposer));
@@ -673,11 +696,8 @@ impl Governance {
         voter.require_auth();
         require_not_paused(&env)?;
         let config = load_config(&env)?;
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(GovernanceError::ProposalNotFound)?;
+        let mut proposal: Proposal =
+            get_proposal_storage(&env, proposal_id).ok_or(GovernanceError::ProposalNotFound)?;
         if proposal.status != ProposalStatus::Active {
             return Err(GovernanceError::ProposalInactive);
         }
@@ -692,9 +712,13 @@ impl Governance {
         // period has fully elapsed — no more votes, and finalize may run.
         if env.ledger().timestamp() >= proposal.voting_ends_at {
             let _ = finalize_proposal(&env, &mut proposal);
-            env.storage()
-                .instance()
-                .set(&DataKey::Proposal(proposal_id), &proposal);
+            match proposal.status {
+                ProposalStatus::Executed
+                | ProposalStatus::Cancelled
+                | ProposalStatus::Expired
+                | ProposalStatus::Rejected => remove_proposal(&env, proposal_id),
+                _ => set_proposal(&env, &proposal),
+            }
             return Err(GovernanceError::VotingPeriodActive);
         }
 
@@ -722,9 +746,7 @@ impl Governance {
                 voted_at: env.ledger().timestamp(),
             },
         );
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(proposal_id), &proposal);
+        set_proposal(&env, &proposal);
         env.events().publish(
             (EVT, symbol_short!("vote")),
             (proposal_id, voter.clone(), in_favor, weight),
@@ -736,11 +758,8 @@ impl Governance {
     pub fn execute_proposal(env: Env, proposal_id: u64) -> Result<(), GovernanceError> {
         require_not_paused(&env)?;
         let config = load_config(&env)?;
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(GovernanceError::ProposalNotFound)?;
+        let mut proposal: Proposal =
+            get_proposal_storage(&env, proposal_id).ok_or(GovernanceError::ProposalNotFound)?;
 
         if proposal.status == ProposalStatus::Cancelled
             || proposal.status == ProposalStatus::Executed
@@ -763,18 +782,20 @@ impl Governance {
         }
 
         let finalization = finalize_proposal(&env, &mut proposal);
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(proposal_id), &proposal);
+        match proposal.status {
+            ProposalStatus::Executed
+            | ProposalStatus::Cancelled
+            | ProposalStatus::Expired
+            | ProposalStatus::Rejected => remove_proposal(&env, proposal_id),
+            _ => set_proposal(&env, &proposal),
+        }
         finalization?;
         if proposal.status != ProposalStatus::Passed {
             return Err(GovernanceError::InvalidProposalState);
         }
 
         if mark_expired_if_due(&env, &mut proposal) {
-            env.storage()
-                .instance()
-                .set(&DataKey::Proposal(proposal_id), &proposal);
+            remove_proposal(&env, proposal_id);
             return Err(GovernanceError::ProposalExpired);
         }
 
@@ -786,9 +807,7 @@ impl Governance {
             (proposal_id, proposal.target_contract.clone()),
         );
         proposal.status = ProposalStatus::Executed;
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(proposal_id), &proposal);
+        remove_proposal(&env, proposal_id);
         bump_instance(&env);
         Ok(())
     }
@@ -1074,11 +1093,8 @@ impl Governance {
         caller.require_auth();
         require_not_paused(&env)?;
         let config = load_config(&env)?;
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(GovernanceError::ProposalNotFound)?;
+        let mut proposal: Proposal =
+            get_proposal_storage(&env, proposal_id).ok_or(GovernanceError::ProposalNotFound)?;
 
         // Finalize lazily first so a proposer can't dodge the Passed-only-admin
         // rule below by cancelling before anyone else has touched a proposal
@@ -1095,9 +1111,13 @@ impl Governance {
             status_changed = true;
         }
         if status_changed {
-            env.storage()
-                .instance()
-                .set(&DataKey::Proposal(proposal_id), &proposal);
+            match proposal.status {
+                ProposalStatus::Executed
+                | ProposalStatus::Cancelled
+                | ProposalStatus::Expired
+                | ProposalStatus::Rejected => remove_proposal(&env, proposal_id),
+                _ => set_proposal(&env, &proposal),
+            }
         }
 
         let caller_is_admin = caller == config.admin;
@@ -1130,9 +1150,7 @@ impl Governance {
         }
 
         proposal.status = ProposalStatus::Cancelled;
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(proposal_id), &proposal);
+        remove_proposal(&env, proposal_id);
         env.events()
             .publish((EVT, symbol_short!("cancel")), (proposal_id, caller));
         bump_instance(&env);
@@ -1140,9 +1158,7 @@ impl Governance {
     }
 
     pub fn get_proposal(env: Env, proposal_id: u64) -> Option<Proposal> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
+        get_proposal_storage(&env, proposal_id)
     }
 
     /// #934: how many votes `voter` has cast. Use with `get_proposal_history`
@@ -1195,11 +1211,7 @@ impl Governance {
             .min(count.saturating_add(1));
         let mut proposals = Vec::new(&env);
         for id in start_id.max(1)..end {
-            if let Some(proposal) = env
-                .storage()
-                .instance()
-                .get::<DataKey, Proposal>(&DataKey::Proposal(id))
-            {
+            if let Some(proposal) = get_proposal_storage(&env, id) {
                 proposals.push_back(proposal);
             }
         }
@@ -1208,11 +1220,8 @@ impl Governance {
 
     /// Explicitly finalize voting or mark a passed proposal expired when due.
     pub fn finalize_proposal_if_due(env: Env, proposal_id: u64) -> Result<(), GovernanceError> {
-        let mut proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(GovernanceError::ProposalNotFound)?;
+        let mut proposal: Proposal =
+            get_proposal_storage(&env, proposal_id).ok_or(GovernanceError::ProposalNotFound)?;
         let mut changed = false;
         if proposal.status == ProposalStatus::Active
             && env.ledger().timestamp() >= proposal.voting_ends_at
@@ -1222,9 +1231,13 @@ impl Governance {
         }
         changed |= mark_expired_if_due(&env, &mut proposal);
         if changed {
-            env.storage()
-                .instance()
-                .set(&DataKey::Proposal(proposal_id), &proposal);
+            match proposal.status {
+                ProposalStatus::Executed
+                | ProposalStatus::Cancelled
+                | ProposalStatus::Expired
+                | ProposalStatus::Rejected => remove_proposal(&env, proposal_id),
+                _ => set_proposal(&env, &proposal),
+            }
         }
         Ok(())
     }
@@ -1348,11 +1361,8 @@ impl Governance {
         voter: Address,
     ) -> Result<i128, GovernanceError> {
         let config = load_config(&env)?;
-        let proposal: Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(GovernanceError::ProposalNotFound)?;
+        let proposal: Proposal =
+            get_proposal_storage(&env, proposal_id).ok_or(GovernanceError::ProposalNotFound)?;
         let weight = proposal_weight(&env, &config.share_token, &voter, proposal.created_at);
         Ok(weight)
     }
