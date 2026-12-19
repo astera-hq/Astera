@@ -1636,26 +1636,6 @@ fn get_token_config(env: &Env, token: &Address) -> PoolResult<TokenConfig> {
         .ok_or(PoolError::StorageCorrupted)
 }
 
-fn normalize_to_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, divide down
-        amount / (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, multiply up
-        amount * (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
-fn denormalize_from_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, multiply up
-        amount * (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, divide down
-        amount / (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
 fn get_credit_score_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::CreditScoreContract)
 }
@@ -1668,42 +1648,80 @@ fn fee_tier_matches(tier: &FeeTier, principal: i128, score: u32) -> bool {
     principal >= tier.min_amount && principal <= tier.max_amount && score >= tier.min_credit_score
 }
 
+fn fee_tiers_overlap(a: &FeeTier, b: &FeeTier) -> bool {
+    a.min_amount <= b.max_amount && b.min_amount <= a.max_amount
+}
+
+fn validate_fee_tier_set(
+    env: &Env,
+    tier_ids: &Vec<u32>,
+    candidate_id: u32,
+    candidate: &FeeTier,
+) -> PoolResult<()> {
+    let mut prev: Option<FeeTier> = None;
+    for i in 0..tier_ids.len() {
+        let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+        if tier_id == candidate_id {
+            continue;
+        }
+        let tier: FeeTier = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeTier(tier_id))
+            .ok_or(PoolError::StorageCorrupted)?;
+        if tier.min_amount > tier.max_amount || tier.fee_bps > BPS_DENOM {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        if let Some(ref p) = prev {
+            if tier.min_amount < p.min_amount
+                || (tier.min_amount == p.min_amount && tier.min_credit_score < p.min_credit_score)
+            {
+                return Err(PoolError::InvalidFeeTier);
+            }
+        }
+        if fee_tiers_overlap(candidate, &tier) {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        prev = Some(tier);
+    }
+    Ok(())
+}
+
 fn resolve_factoring_fee(
     env: &Env,
     config: &PoolConfig,
     principal: i128,
     sme: Address,
-    token: &Address,
+    _token: &Address,
 ) -> PoolResult<i128> {
     let mut fee_bps = config.factoring_fee_bps;
 
     if let Some(cs_contract) = get_credit_score_contract(env) {
         let credit_client = CreditScoreClient::new(env, &cs_contract);
-        let credit_data = credit_client.get_credit_score(&sme);
-        let tier_ids: Vec<u32> = env
-            .storage()
-            .instance()
-            .get(&DataKey::FeeTierIds)
-            .unwrap_or(Vec::new(env));
+        if let Ok(Ok(credit_data)) = credit_client.try_get_credit_score(&sme) {
+            let tier_ids: Vec<u32> = env
+                .storage()
+                .instance()
+                .get(&DataKey::FeeTierIds)
+                .unwrap_or(Vec::new(env));
 
-        for i in 0..tier_ids.len() {
-            let tier_id = tier_ids.get(i).expect("storage corrupted");
-            if let Some(tier) = env.storage().instance().get(&DataKey::FeeTier(tier_id)) {
+            for i in 0..tier_ids.len() {
+                let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+                let tier: FeeTier = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::FeeTier(tier_id))
+                    .ok_or(PoolError::StorageCorrupted)?;
                 if fee_tier_matches(&tier, principal, credit_data.score) {
                     fee_bps = tier.fee_bps;
                     break;
                 }
             }
         }
+        // On credit-score call failure, fall back to the configured default tier.
     }
 
-    // #367: Normalize principal to stroops for fee calculation
-    let token_config = get_token_config(env, token)?;
-    let normalized_principal = normalize_to_stroops(principal, token_config.decimals);
-    let normalized_fee = calculate_factoring_fee(normalized_principal, fee_bps)?;
-    // Denormalize fee back to token units
-    let fee = denormalize_from_stroops(normalized_fee, token_config.decimals);
-    Ok(fee)
+    calculate_factoring_fee(principal, fee_bps)
 }
 
 fn required_collateral(principal: i128, config: &CollateralConfig) -> i128 {
@@ -5429,12 +5447,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
@@ -6507,12 +6526,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
