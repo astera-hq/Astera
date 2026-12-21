@@ -555,7 +555,7 @@ impl ComplianceContract {
         if !is_admin {
             if let Some(last_at) = env
                 .storage()
-                .instance()
+                .persistent()
                 .get::<DataKey, u64>(&last_screened_key)
             {
                 let interval = Self::get_rescreening_interval(env.clone());
@@ -622,7 +622,12 @@ impl ComplianceContract {
         );
 
         // Update last screening timestamp for this (screener, subject) pair
-        env.storage().instance().set(&last_screened_key, &now);
+        env.storage().persistent().set(&last_screened_key, &now);
+        env.storage().persistent().extend_ttl(
+            &last_screened_key,
+            REGISTRY_TTL,
+            REGISTRY_TTL,
+        );
 
         Self::sync_status_lists(&env, &address, &status);
 
@@ -655,12 +660,17 @@ impl ComplianceContract {
         // #927: enforce cooldown — review cannot be re-requested for the same
         // address within REVIEW_REQUEST_COOLDOWN_SECS, regardless of caller.
         let cooldown_key = DataKey::ReviewRequestedAt(address.clone());
-        if let Some(last_at) = env.storage().instance().get::<DataKey, u64>(&cooldown_key) {
+        if let Some(last_at) = env.storage().persistent().get::<DataKey, u64>(&cooldown_key) {
             if now < last_at.saturating_add(REVIEW_REQUEST_COOLDOWN_SECS) {
                 return Err(ComplianceError::ReviewRequestTooSoon);
             }
         }
-        env.storage().instance().set(&cooldown_key, &now);
+        env.storage().persistent().set(&cooldown_key, &now);
+        env.storage().persistent().extend_ttl(
+            &cooldown_key,
+            REGISTRY_TTL,
+            REGISTRY_TTL,
+        );
         let existing: Option<ComplianceRecord> = env
             .storage()
             .persistent()
