@@ -137,11 +137,13 @@ export class AsteraClient {
       dueDate: number;
       description: string;
       verificationHash?: string;
+      documentHash?: string;
+      metadataUri?: string;
       onProgress?: (progress: TransactionProgress) => void;
     }): Promise<string> => {
-      const { signer, owner, debtor, amount, dueDate, description, verificationHash, onProgress } = params;
+      const { signer, owner, debtor, amount, dueDate, description, verificationHash, documentHash, metadataUri, onProgress } = params;
       return this.invoiceClient.createInvoice({
-        signer, owner, debtor, amount, dueDate, description, verificationHash, onProgress,
+        signer, owner, debtor, amount, dueDate, description, verificationHash, documentHash, metadataUri, onProgress,
       });
     },
 

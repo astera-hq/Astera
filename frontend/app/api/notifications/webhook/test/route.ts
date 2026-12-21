@@ -1,33 +1,72 @@
 import { NextResponse } from 'next/server';
-import { isSafeWebhookUrl } from '@/lib/server/webhook-url';
+import { jwtVerify } from 'jose';
+import { isSafeWebhookUrl, validateAndGetAddress } from '@/lib/server/webhook-url';
+import { getSep10Secret, SEP10_AUDIENCE, SEP10_ISSUER, sep10Key } from '@/lib/sep10-jwt';
 import { checkRateLimit, getClientIdentifier, getRateLimitHeaders } from '@/lib/rateLimiter';
+import { getPreferences } from '@/lib/notificationPrefsStore';
+import { Agent } from 'undici';
 
 export const dynamic = 'force-dynamic';
 
 const TIMEOUT_MS = 6000;
+const JWT_SECRET = getSep10Secret();
+
+async function authenticateRequest(request: Request): Promise<string | null> {
+  if (!JWT_SECRET) return null;
+
+  const auth = request.headers.get('authorization') || '';
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+
+  try {
+    const { payload } = await jwtVerify(m[1]!, sep10Key(JWT_SECRET), {
+      issuer: SEP10_ISSUER,
+      audience: SEP10_AUDIENCE,
+    });
+    return (payload.sub as string) || null;
+  } catch {
+    return null;
+  }
+}
 
 export async function POST(req: Request) {
-  const identifier = getClientIdentifier(req);
-  const rateLimitResult = checkRateLimit(identifier, { maxRequests: 5, windowMs: 60_000 });
+  const account = await authenticateRequest(req);
+  if (!account) {
+    return NextResponse.json({ ok: false, error: 'Unauthorized' }, { status: 401 });
+  }
 
-  if (!rateLimitResult.allowed) {
+  const clientIdentifier = getClientIdentifier(req);
+  const accountIdentifier = `account:${account}`;
+
+  const ipRateLimitResult = checkRateLimit(clientIdentifier, { maxRequests: 5, windowMs: 60_000 });
+  const accountRateLimitResult = checkRateLimit(accountIdentifier, { maxRequests: 5, windowMs: 60_000 });
+
+  if (!ipRateLimitResult.allowed || !accountRateLimitResult.allowed) {
+    const result = !ipRateLimitResult.allowed ? ipRateLimitResult : accountRateLimitResult;
     return NextResponse.json(
       { ok: false, error: 'Too many requests' },
-      { status: 429, headers: getRateLimitHeaders(rateLimitResult) },
+      { status: 429, headers: getRateLimitHeaders(result) },
     );
   }
 
-  let body: unknown = null;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+  const prefs = await getPreferences(account);
+  if (!prefs?.webhook?.enabled || !prefs.webhook.url) {
+    return NextResponse.json(
+      { ok: false, error: 'Webhook not configured in preferences' },
+      { status: 400 },
+    );
   }
 
-  const url =
-    typeof (body as { url?: unknown })?.url === 'string' ? (body as { url: string }).url : '';
+  const webhookUrl = prefs.webhook.url;
 
-  if (!(await isSafeWebhookUrl(url))) {
+  if (!(await isSafeWebhookUrl(webhookUrl))) {
+    return NextResponse.json({ ok: false, error: 'Invalid webhook URL' }, { status: 400 });
+  }
+
+  let resolvedAddress: string;
+  try {
+    resolvedAddress = await validateAndGetAddress(webhookUrl);
+  } catch {
     return NextResponse.json({ ok: false, error: 'Invalid webhook URL' }, { status: 400 });
   }
 
@@ -48,12 +87,26 @@ export async function POST(req: Request) {
       },
     };
 
-    const res = await fetch(url, {
+    const parsed = new URL(webhookUrl);
+    const agent = new Agent({
+      connect: {
+        lookup: async (hostname, options, callback) => {
+          if (options.all) {
+            callback(null, [{ address: resolvedAddress, family: 4 }]);
+          } else {
+            callback(null, resolvedAddress, 4);
+          }
+        },
+      },
+    });
+
+    const res = await fetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal: controller.signal,
       redirect: 'error',
+      dispatcher: agent,
     });
 
     if (!res.ok) {
@@ -63,7 +116,7 @@ export async function POST(req: Request) {
       );
     }
 
-    return NextResponse.json({ ok: true }, { headers: getRateLimitHeaders(rateLimitResult) });
+    return NextResponse.json({ ok: true }, { headers: getRateLimitHeaders(accountRateLimitResult) });
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : 'Webhook request failed';
     return NextResponse.json({ ok: false, error: msg }, { status: 502 });

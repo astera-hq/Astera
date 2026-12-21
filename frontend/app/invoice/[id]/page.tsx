@@ -27,6 +27,7 @@ import CollateralPanel from '@/components/invoice/CollateralPanel';
 import CoFundingPanel from '@/components/invoice/CoFundingPanel';
 import InvoiceHistory from '@/components/invoice/InvoiceHistory';
 import RepaymentPanel from '@/components/invoice/RepaymentPanel';
+import ExtensionPanel from '@/components/invoice/ExtensionPanel';
 import DisputePanel from '@/components/invoice/DisputePanel';
 
 export default function InvoiceDetailPage() {
@@ -168,6 +169,8 @@ export default function InvoiceDetailPage() {
           remainingDue={remainingDue}
           onOpenDeposit={() => actions.setCollateralModalOpen(true)}
           onDepositCollateral={() => void actions.handleDepositCollateral()}
+          onWithdrawCollateral={() => void actions.handleWithdrawCollateral()}
+          withdrawCollateralLoading={actions.withdrawCollateralLoading}
         />
 
         <CoFundingPanel
@@ -186,6 +189,15 @@ export default function InvoiceDetailPage() {
         />
 
         <div className="space-y-3">
+          {isOwner && (
+            <ExtensionPanel
+              invoiceId={invoice.id}
+              owner={invoice.owner}
+              status={metadata.status}
+              dueDate={invoice.dueDate}
+              pendingDueDate={null}
+            />
+          )}
           <RepaymentPanel
             isOwner={isOwner}
             status={metadata.status}

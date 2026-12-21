@@ -125,6 +125,8 @@ pub struct PendingScreener {
 
 #[contracttype]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     Initialized,
     Paused,
@@ -172,6 +174,45 @@ pub struct ComplianceContract;
 
 #[contractimpl]
 impl ComplianceContract {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     pub fn initialize(env: Env, admin: Address) {
         admin.require_auth();
         if env.storage().instance().has(&DataKey::Initialized) {
@@ -514,7 +555,7 @@ impl ComplianceContract {
         if !is_admin {
             if let Some(last_at) = env
                 .storage()
-                .instance()
+                .persistent()
                 .get::<DataKey, u64>(&last_screened_key)
             {
                 let interval = Self::get_rescreening_interval(env.clone());
@@ -581,7 +622,12 @@ impl ComplianceContract {
         );
 
         // Update last screening timestamp for this (screener, subject) pair
-        env.storage().instance().set(&last_screened_key, &now);
+        env.storage().persistent().set(&last_screened_key, &now);
+        env.storage().persistent().extend_ttl(
+            &last_screened_key,
+            REGISTRY_TTL,
+            REGISTRY_TTL,
+        );
 
         Self::sync_status_lists(&env, &address, &status);
 
@@ -614,12 +660,17 @@ impl ComplianceContract {
         // #927: enforce cooldown — review cannot be re-requested for the same
         // address within REVIEW_REQUEST_COOLDOWN_SECS, regardless of caller.
         let cooldown_key = DataKey::ReviewRequestedAt(address.clone());
-        if let Some(last_at) = env.storage().instance().get::<DataKey, u64>(&cooldown_key) {
+        if let Some(last_at) = env.storage().persistent().get::<DataKey, u64>(&cooldown_key) {
             if now < last_at.saturating_add(REVIEW_REQUEST_COOLDOWN_SECS) {
                 return Err(ComplianceError::ReviewRequestTooSoon);
             }
         }
-        env.storage().instance().set(&cooldown_key, &now);
+        env.storage().persistent().set(&cooldown_key, &now);
+        env.storage().persistent().extend_ttl(
+            &cooldown_key,
+            REGISTRY_TTL,
+            REGISTRY_TTL,
+        );
         let existing: Option<ComplianceRecord> = env
             .storage()
             .persistent()

@@ -404,3 +404,113 @@ export async function getSmeRiskSignals(pool: Pool, sme: string): Promise<Array<
     totalVolume: BigInt(row.total_volume),
   }));
 }
+
+/**
+ * Open secondary-market listing ids, replayed from lst_open / lst_cncl / lst_buy
+ * events in ledger order (#1957). A listing is open after its lst_open and is
+ * removed by a later lst_cncl or lst_buy for the same listing id.
+ */
+export function getOpenListingIds(db: Database.Database): number[] {
+  const rows = db.prepare(`
+    SELECT event_type, value FROM events
+    WHERE event_type IN ('lst_open', 'lst_cncl', 'lst_buy')
+    ORDER BY ledger_sequence ASC, id ASC
+  `).all() as Array<{ event_type: string; value: string | null }>;
+
+  const open = new Set<number>();
+  for (const row of rows) {
+    const listingId = Number(parseEventValue(row.value)[0]);
+    if (!Number.isFinite(listingId)) continue;
+    if (row.event_type === 'lst_open') {
+      open.add(listingId);
+    } else {
+      open.delete(listingId);
+    }
+  }
+  return [...open].sort((a, b) => a - b);
+}
+
+export interface TrancheApyBreakdown {
+  realizedApyPct: number;
+  sampleSize: number;
+}
+
+const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * Realized APY per tranche for a token over the trailing 365 days (#1957).
+ *
+ * `fund` events record the senior and junior capital deployed into an invoice,
+ * and `repay` events record what each tranche received back through the
+ * waterfall. For every repaid invoice, a tranche's profit is returned minus
+ * deployed, and its capital-days is deployed times days held. The APY is
+ * total profit divided by total capital-days, annualized and expressed as a
+ * percentage. Invoices with no matching fund event, or with a zero hold time,
+ * are skipped.
+ */
+export function getTrancheRealizedApy(
+  db: Database.Database,
+  token: string,
+  nowMs: number = Date.now(),
+): { senior: TrancheApyBreakdown; junior: TrancheApyBreakdown } {
+  const rows = db.prepare(`
+    SELECT event_type, value, ledger_close_at FROM events
+    WHERE event_type IN ('fund', 'repay') AND topic LIKE '["tranche"%'
+    ORDER BY ledger_sequence ASC, id ASC
+  `).all() as Array<{ event_type: string; value: string | null; ledger_close_at: string }>;
+
+  type Funding = { atMs: number; senior: number; junior: number };
+  const fundings = new Map<string, Funding>();
+  const acc = {
+    senior: { profit: 0, capitalDays: 0, sampleSize: 0 },
+    junior: { profit: 0, capitalDays: 0, sampleSize: 0 },
+  };
+
+  for (const row of rows) {
+    const [invoiceId, rowToken, seniorAmt, juniorAmt] = parseEventValue(row.value);
+    if (rowToken !== token) continue;
+    const key = String(Number(invoiceId));
+    const atMs = Date.parse(row.ledger_close_at);
+    if (!Number.isFinite(atMs)) continue;
+
+    if (row.event_type === 'fund') {
+      fundings.set(key, { atMs, senior: Number(seniorAmt), junior: Number(juniorAmt) });
+      continue;
+    }
+
+    const funding = fundings.get(key);
+    if (!funding) continue;
+    fundings.delete(key);
+    if (atMs < nowMs - YEAR_MS) continue;
+
+    const days = (atMs - funding.atMs) / (24 * 60 * 60 * 1000);
+    if (days <= 0) continue;
+
+    const tranches: Array<['senior' | 'junior', number, number]> = [
+      ['senior', funding.senior, Number(seniorAmt)],
+      ['junior', funding.junior, Number(juniorAmt)],
+    ];
+    for (const [name, deployed, returned] of tranches) {
+      if (!(deployed > 0) || !Number.isFinite(returned)) continue;
+      acc[name].profit += returned - deployed;
+      acc[name].capitalDays += deployed * days;
+      acc[name].sampleSize += 1;
+    }
+  }
+
+  const toApy = (t: { profit: number; capitalDays: number; sampleSize: number }): TrancheApyBreakdown => ({
+    realizedApyPct: t.capitalDays > 0 ? (t.profit / t.capitalDays) * 365 * 100 : 0,
+    sampleSize: t.sampleSize,
+  });
+  return { senior: toApy(acc.senior), junior: toApy(acc.junior) };
+}
+
+function parseEventValue(raw: string | null): any[] {
+  if (raw == null) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}

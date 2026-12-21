@@ -268,3 +268,35 @@ fn test_proposal_cannot_execute_before_timelock() {
         GovernanceError::TimelockActive
     );
 }
+
+#[test]
+fn test_execute_uses_snapshot_execution_delay_after_config_lowered() {
+    let f = setup();
+
+    let proposal_id = f.governance_client.create_proposal(
+        &f.admin,
+        &String::from_str(&f.env, "Delay snapshot"),
+        &f.target_id,
+        &GovernanceAction::Pool(PoolAction::SetPoolYield(1500u32)),
+        &ProposalCategory::ParameterChange,
+    );
+
+    f.governance_client.vote(&proposal_id, &f.voter, &true);
+
+    // Lower the live config delay after the proposal was created.
+    f.governance_client.set_execution_delay(&f.admin, &10u64);
+
+    // Advance past voting period + lowered delay, but not past the original snapshot delay.
+    f.env
+        .ledger()
+        .with_mut(|l| l.timestamp += VOTING_PERIOD + 10 + 2);
+    let err = f.governance_client.try_execute_proposal(&proposal_id);
+    assert_eq!(err, Err(Ok(GovernanceError::TimelockActive)));
+
+    // Once the original snapshot delay has elapsed, execution succeeds.
+    f.env.ledger().with_mut(|l| l.timestamp += EXEC_DELAY);
+    f.governance_client.execute_proposal(&proposal_id);
+
+    let proposal = f.governance_client.get_proposal(&proposal_id).unwrap();
+    assert_eq!(proposal.status, ProposalStatus::Executed);
+}

@@ -287,10 +287,8 @@ pub struct CollateralDepositView {
     pub posted_at: u64,
     pub released_at: u64,
     pub seized_at: u64,
-    /// #1329: actual liquidation proceeds from Dutch auction settlement,
-    /// denominated in proceeds_token (distinct from the collateral token).
-    /// Zero if not yet settled, or pre-settlement if pool hasn't been updated yet.
-    pub settled_price: i128,
+    pub collateral_bps_at_deposit: u32,
+    pub threshold_at_deposit: i128,
 }
 
 // ---- Pure pricing engine ----
@@ -781,7 +779,7 @@ impl InsuranceReserve {
         let recovered = pool_client
             .get_collateral_deposit(&invoice_id)
             .filter(|c| c.settled)
-            .map(|c| c.settled_price)
+            .map(|c| c.amount)
             .unwrap_or(0);
         let shortfall = owed
             .checked_sub(recovered)

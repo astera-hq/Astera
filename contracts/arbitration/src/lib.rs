@@ -131,6 +131,9 @@ pub enum ArbitrationError {
     /// `select_jurors` called again on a case whose re-draws are already
     /// exhausted — `admin_resolve_no_quorum` should be used instead.
     RetriesExhausted = 26,
+    /// `retry_invoice_resolution` called for a case whose resolution was
+    /// already applied to the invoice.
+    ResolutionAlreadyApplied = 27,
 }
 
 #[contracttype]
@@ -245,6 +248,8 @@ pub struct ArbitrationConfig {
 
 #[contracttype]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     Initialized,
     Paused,
@@ -264,6 +269,7 @@ pub enum DataKey {
     InvoiceCase(u64),
     Evidence(u64),
     Vote(u64, Address),
+    ResolutionApplied(u64),
 }
 
 const EVT: Symbol = symbol_short!("ARBTRTN");
@@ -284,6 +290,45 @@ pub struct ArbitrationContract;
 
 #[contractimpl]
 impl ArbitrationContract {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin).unwrap_or_else(|_| panic!("unauthorized"));
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -972,6 +1017,20 @@ impl ArbitrationContract {
             return Ok(());
         }
 
+        // Neutral tie rule: a split committee does not pick a winner. Escalate
+        // for re-draw/admin resolution instead of biasing toward either party.
+        if favor_debtor == favor_sme {
+            case.status = CaseStatus::NoQuorumEscalated;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Case(case_id), &case);
+            env.events().publish(
+                (EVT, symbol_short!("tiecase")),
+                (case_id, case.retry_count),
+            );
+            return Ok(());
+        }
+
         let outcome_favor_debtor = favor_debtor > favor_sme;
         let resolution = if outcome_favor_debtor {
             DisputeResolution::InFavorOfDebtor
@@ -1006,7 +1065,12 @@ impl ArbitrationContract {
 
         // Best-effort — see `call_invoice_resolve`'s doc comment for why a
         // failed sync must never unwind the settlement above.
-        let synced = Self::call_invoice_resolve(&env, case.invoice_id, resolution);
+        let synced = Self::call_invoice_resolve(&env, case.invoice_id, resolution.clone());
+        if synced {
+            env.storage()
+                .persistent()
+                .set(&DataKey::ResolutionApplied(case_id), &true);
+        }
 
         env.events().publish(
             (EVT, symbol_short!("resolved")),
@@ -1053,10 +1117,46 @@ impl ArbitrationContract {
             .set(&DataKey::Case(case_id), &case);
 
         // Best-effort — see `call_invoice_resolve`'s doc comment.
-        let synced = Self::call_invoice_resolve(&env, case.invoice_id, resolution);
+        let synced = Self::call_invoice_resolve(&env, case.invoice_id, resolution.clone());
+        if synced {
+            env.storage()
+                .persistent()
+                .set(&DataKey::ResolutionApplied(case_id), &true);
+        }
 
         env.events()
             .publish((EVT, symbol_short!("adminres")), (case_id, admin, synced));
+        Ok(())
+    }
+
+    /// Permissionless retry for finalized cases whose invoice sync did not land.
+    pub fn retry_invoice_resolution(env: Env, case_id: u64) -> Result<(), ArbitrationError> {
+        require_not_paused(&env);
+        let case: DisputeCase = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Case(case_id))
+            .ok_or(ArbitrationError::CaseNotFound)?;
+        if case.status != CaseStatus::Resolved || case.resolution == DisputeResolution::Pending {
+            return Err(ArbitrationError::InvalidCaseStatus);
+        }
+        let applied = env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::ResolutionApplied(case_id))
+            .unwrap_or(false);
+        if applied {
+            return Err(ArbitrationError::ResolutionAlreadyApplied);
+        }
+        let synced = Self::call_invoice_resolve(&env, case.invoice_id, case.resolution.clone());
+        if !synced {
+            return Err(ArbitrationError::InvoiceCallFailed);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::ResolutionApplied(case_id), &true);
+        env.events()
+            .publish((EVT, symbol_short!("resretry")), (case_id, case.invoice_id));
         Ok(())
     }
 

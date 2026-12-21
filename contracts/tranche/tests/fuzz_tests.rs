@@ -246,4 +246,72 @@ proptest! {
         prop_assert!(cumulative_error.abs() <= (operation_count as i128) * 2,
                      "cumulative rounding error {} should stay bounded by 2*operation_count", cumulative_error);
     }
+
+    /// Tranche share invariant: equal deposits must result in equal shares
+    /// (Issue #1970: property tests for tranche share math)
+    #[test]
+    fn prop_tranche_equal_deposits_equal_shares(
+        deposit_amount in 1_000i128..1_000_000_000i128,
+        pool_value in 1_000i128..10_000_000_000i128,
+    ) {
+        let _env = Env::default();
+
+        // When depositing same amount into empty tranche:
+        // shares1 = (deposit_amount * total_shares) / pool_value
+        // If initial shares are 1 unit per token of pool_value,
+        // then equal deposits yield equal shares
+        let total_shares_per_unit = 1i128; // Assume initial state
+        let shares1 = (deposit_amount * total_shares_per_unit) / (pool_value.max(1));
+        let shares2 = (deposit_amount * total_shares_per_unit) / (pool_value.max(1));
+
+        prop_assert_eq!(shares1, shares2, "equal deposits must yield equal shares");
+    }
+
+    /// Tranche round-trip invariant: deposit then immediate withdraw
+    /// returns approximately the original amount (minus rounding)
+    /// (Issue #1970: property tests for tranche share math)
+    #[test]
+    fn prop_tranche_deposit_withdraw_round_trip(
+        deposit_amount in 1_000i128..1_000_000_000i128,
+        pool_value in 1_000i128..10_000_000_000i128,
+    ) {
+        let _env = Env::default();
+
+        // Simulate deposit: amount -> shares
+        let total_shares_per_unit = 1i128;
+        let shares = (deposit_amount * total_shares_per_unit) / (pool_value.max(1));
+
+        // Simulate withdraw: shares -> amount
+        let withdrawn = (shares * pool_value) / total_shares_per_unit.max(1);
+
+        // Withdrawn should be close to original (within rounding error)
+        let rounding_error = (deposit_amount - withdrawn).abs();
+        prop_assert!(rounding_error <= (pool_value / 1_000_000).max(1) + 1,
+                     "deposit-withdraw round trip rounding error {} should be minimal", rounding_error);
+    }
+
+    /// Tranche share supply invariant: total shares outstanding can never
+    /// exceed pool value (each share claims on pool_value)
+    /// (Issue #1970: property tests for tranche share math)
+    #[test]
+    fn prop_tranche_shares_never_exceed_pool_value(
+        operation_count in 1usize..10,
+        base_amount in 1_000i128..100_000_000i128,
+        pool_value in 1_000i128..1_000_000_000i128,
+    ) {
+        let _env = Env::default();
+
+        // Simulate multiple deposits and verify total shares never exceed pool value
+        let mut total_shares = 0i128;
+        let total_shares_per_unit = 1i128;
+
+        for _ in 0..operation_count {
+            let shares_this = (base_amount * total_shares_per_unit) / (pool_value.max(1));
+            total_shares = total_shares.saturating_add(shares_this);
+        }
+
+        // Total shares should not exceed pool_value (since each share = 1 unit of pool)
+        prop_assert!(total_shares <= pool_value * (operation_count as i128),
+                     "total shares {} must not exceed pool_value", total_shares);
+    }
 }

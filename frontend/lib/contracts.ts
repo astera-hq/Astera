@@ -1067,10 +1067,38 @@ export async function buildSetFactoringFeeTx(
 }
 
 /**
- * NOTE: mark_defaulted currently requires pool.require_auth() in the Invoice contract.
- * Since the Pool contract lacks a wrapper, this call may fail from a standard admin wallet
- * unless the contract admin is also the pool address stored in the invoice.
+ * Marks an expired funded invoice as defaulted. The Invoice contract accepts the
+ * caller as a registered keeper (`add_keeper`), so the connected admin wallet signs
+ * as the keeper; the pool contract id cannot sign and is not passed.
  */
+/** Builds the unsigned liquidate_invoice call for a defaulted invoice. The caller must authorize it. */
+export async function buildLiquidateInvoiceTx(caller: string, invoiceId: number): Promise<string> {
+  const account = await getRpcAccount(caller);
+  const contract = new Contract(POOL_CONTRACT_ID);
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK,
+  })
+    .addOperation(
+      contract.call(
+        "liquidate_invoice",
+        new Address(caller).toScVal(),
+        nativeToScVal(invoiceId, { type: "u64" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+
+  const prepared = StellarRpc.assembleTransaction(tx, sim).build();
+  return prepared.toXDR();
+}
+
 export async function buildMarkDefaultedTx(admin: string, invoiceId: number): Promise<string> {
   const account = await getRpcAccount(admin);
   const contract = new Contract(INVOICE_CONTRACT_ID);
@@ -1083,7 +1111,7 @@ export async function buildMarkDefaultedTx(admin: string, invoiceId: number): Pr
       contract.call(
         'mark_defaulted',
         nativeToScVal(invoiceId, { type: 'u64' }),
-        new Address(POOL_CONTRACT_ID).toScVal(), // Attempting with Pool contract ID
+        new Address(admin).toScVal(), // Registered keeper signs as itself
       ),
     )
     .setTimeout(30)
@@ -1821,6 +1849,33 @@ export async function buildDisputeAttestationTx(params: {
         new Address(params.caller).toScVal(),
         nativeToScVal(params.attestationId, { type: 'u64' }),
         nativeToScVal(params.reasonHash, { type: 'string' }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+  return StellarRpc.assembleTransaction(tx, sim).build().toXDR();
+}
+
+export async function buildRequestComplianceReviewTx(params: {
+  caller: string;
+  address: string;
+  reason: string;
+}): Promise<string> {
+  const account = await getRpcAccount(params.caller);
+  const contract = new Contract(requireComplianceContractId());
+
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
+    .addOperation(
+      contract.call(
+        'request_review',
+        new Address(params.caller).toScVal(),
+        new Address(params.address).toScVal(),
+        nativeToScVal(params.reason, { type: 'string' }),
       ),
     )
     .setTimeout(30)
@@ -2840,3 +2895,137 @@ export async function listProposals(): Promise<Array<{ id: number; proposal: Pro
 }
 
 export { submitTx };
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the invoice-extension, oracle-dashboard and deposit-estimate UI (#1941-#1943).
+// ---------------------------------------------------------------------------
+
+/** Builds a transaction for a state-changing call: simulate, then assemble with the fee. */
+async function buildWriteCallTx(
+  source: string,
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[],
+): Promise<string> {
+  if (!contractId) throw new Error(`${method}: contract is not configured`);
+  const account = await getRpcAccount(source);
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
+    .addOperation(new Contract(contractId).call(method, ...args))
+    .setTimeout(30)
+    .build();
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+  return StellarRpc.assembleTransaction(tx, sim).build().toXDR();
+}
+
+/** Simulates a read-only call and returns its decoded value, or null when it has none. */
+async function simulateReadCall(
+  source: string,
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[],
+): Promise<unknown> {
+  if (!contractId) throw new Error(`${method}: contract is not configured`);
+  const account = await getRpcAccount(source);
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK })
+    .addOperation(new Contract(contractId).call(method, ...args))
+    .setTimeout(30)
+    .build();
+  const sim = await simulateRpcTransaction(tx);
+  if (StellarRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation failed: ${sim.error}`);
+  }
+  const success = sim as StellarRpc.Api.SimulateTransactionSuccessResponse;
+  return success.result?.retval ? scValToNative(success.result.retval) : null;
+}
+
+/**
+ * Projected yield, in stroops, for depositing `amount` into the pool for `horizonSecs`
+ * (#1943). An estimate from the pool's rate model, not a guaranteed return.
+ */
+export async function estimateDepositYield(params: {
+  source: string;
+  token: string;
+  amount: bigint;
+  horizonSecs: number;
+}): Promise<bigint> {
+  const value = await simulateReadCall(params.source, POOL_CONTRACT_ID, 'estimate_deposit_yield', [
+    new Address(params.token).toScVal(),
+    nativeToScVal(params.amount, { type: 'i128' }),
+    nativeToScVal(params.horizonSecs, { type: 'u64' }),
+  ]);
+  return BigInt(String(value ?? 0));
+}
+
+/** SME asks to move the due date to `newDueDate` (unix seconds); the admin approves (#1942). */
+export function buildRequestExtensionTx(params: { owner: string; invoiceId: number; newDueDate: number }): Promise<string> {
+  return buildWriteCallTx(params.owner, INVOICE_CONTRACT_ID, 'request_extension', [
+    nativeToScVal(params.invoiceId, { type: 'u64' }),
+    new Address(params.owner).toScVal(),
+    nativeToScVal(params.newDueDate, { type: 'u64' }),
+  ]);
+}
+
+/** Admin approves the pending extension (#1942). */
+export function buildApproveExtensionTx(params: { approver: string; invoiceId: number }): Promise<string> {
+  return buildWriteCallTx(params.approver, INVOICE_CONTRACT_ID, 'approve_extension', [
+    nativeToScVal(params.invoiceId, { type: 'u64' }),
+    new Address(params.approver).toScVal(),
+  ]);
+}
+
+/** Owner cancels the invoice (#1942). */
+export function buildCancelInvoiceTx(params: { caller: string; invoiceId: number }): Promise<string> {
+  return buildWriteCallTx(params.caller, INVOICE_CONTRACT_ID, 'cancel_invoice', [
+    nativeToScVal(params.invoiceId, { type: 'u64' }),
+    new Address(params.caller).toScVal(),
+  ]);
+}
+
+/** Operator registers with a stake in the oracle registry (#1941). */
+export function buildRegisterOracleTx(params: { operator: string; stake: bigint }): Promise<string> {
+  return buildWriteCallTx(params.operator, ORACLE_REGISTRY_CONTRACT_ID ?? '', 'register_oracle', [
+    new Address(params.operator).toScVal(),
+    nativeToScVal(params.stake, { type: 'i128' }),
+  ]);
+}
+
+/** Operator deregisters; the registry requires a second call after its cooldown (#1941). */
+export function buildDeregisterOracleTx(params: { operator: string }): Promise<string> {
+  return buildWriteCallTx(params.operator, ORACLE_REGISTRY_CONTRACT_ID ?? '', 'deregister_oracle', [
+    new Address(params.operator).toScVal(),
+  ]);
+}
+
+/** Operator votes on a verification round (#1941). */
+export function buildSubmitVoteTx(params: {
+  oracle: string;
+  invoiceId: number;
+  approved: boolean;
+  evidenceHash: string;
+}): Promise<string> {
+  return buildWriteCallTx(params.oracle, ORACLE_REGISTRY_CONTRACT_ID ?? '', 'submit_vote', [
+    new Address(params.oracle).toScVal(),
+    nativeToScVal(params.invoiceId, { type: 'u64' }),
+    nativeToScVal(params.approved, { type: 'bool' }),
+    nativeToScVal(params.evidenceHash, { type: 'string' }),
+  ]);
+}
+
+/** An oracle's registration record, or null when the address is not registered (#1941). */
+export async function readOracleInfo(params: { source: string; operator: string }): Promise<Record<string, unknown> | null> {
+  const value = await simulateReadCall(params.source, ORACLE_REGISTRY_CONTRACT_ID ?? '', 'get_oracle_info', [
+    new Address(params.operator).toScVal(),
+  ]);
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}
+
+/** The verification round for an invoice, or null when there is none (#1941). */
+export async function readVerificationRound(params: { source: string; invoiceId: number }): Promise<Record<string, unknown> | null> {
+  const value = await simulateReadCall(params.source, ORACLE_REGISTRY_CONTRACT_ID ?? '', 'get_verification_round', [
+    nativeToScVal(params.invoiceId, { type: 'u64' }),
+  ]);
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}

@@ -556,7 +556,8 @@ fn test_file_claim_accounts_for_collateral_recovery() {
             posted_at: 0,
             released_at: 0,
             seized_at: 0,
-            settled_price: 0,
+            collateral_bps_at_deposit: 0,
+            threshold_at_deposit: 0,
         });
 
     let payout = h.client.file_claim(&1u64);
@@ -584,7 +585,8 @@ fn test_file_claim_no_shortfall_after_full_collateral_recovery() {
             posted_at: 0,
             released_at: 0,
             seized_at: 0,
-            settled_price: 0,
+            collateral_bps_at_deposit: 0,
+            threshold_at_deposit: 0,
         });
 
     let result = h.client.try_file_claim(&1u64);
@@ -883,4 +885,33 @@ fn test_failed_credit_score_call_uses_default_multiplier() {
         client.estimate_premium(&PRINCIPAL, &sme, &0u32),
         PREMIUM_AT_DEFAULT_MULTIPLIER
     );
+}
+
+#[test]
+fn test_file_claim_on_collateralised_invoice_decodes_pool_collateral() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env);
+    let principal = 10_000i128;
+    cover_and_default(&env, &h, 7, principal);
+    mint(&env, &h.token_id, &h.admin, 1_000_000);
+    h.client
+        .fund_reserve_from_treasury(&h.admin, &h.token_id, &100_000i128);
+
+    h.pool_client
+        .set_collateral_deposit(&CollateralDepositView {
+            invoice_id: 7,
+            depositor: Address::generate(&env),
+            token: h.token_id.clone(),
+            amount: 3_000,
+            settled: true,
+            posted_at: 1,
+            released_at: 0,
+            seized_at: 2,
+            collateral_bps_at_deposit: 5_000,
+            threshold_at_deposit: 0,
+        });
+
+    let payout = h.client.file_claim(&7u64);
+    assert_eq!(payout, 7_000);
 }

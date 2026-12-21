@@ -72,6 +72,10 @@ impl DummyInvoice {
         }
         (true, 0)
     }
+
+    pub fn get_invoice_verification_hash(env: Env, _id: u64) -> String {
+        String::from_str(&env, "hash")
+    }
 }
 
 const QUORUM_BPS: i128 = 6_600;

@@ -261,6 +261,8 @@ const COMPLETED_INVOICE_TTL: u32 = LEDGERS_PER_DAY * 365 * 5;
 // seizure) so auditors and the SME have time to verify the record exists,
 // covering the post-settlement audit/dispute window.
 const SETTLEMENT_COLLATERAL_TTL: u32 = LEDGERS_PER_DAY * 90;
+/// TTL for per-investor persistent state so passive positions survive across ledgers.
+const INVESTOR_DATA_TTL: u32 = LEDGERS_PER_DAY * 365;
 // #1628: how long collateral must sit against an invoice that is still
 // fundable before its depositor may withdraw it. Cancelled and expired
 // invoices can be withdrawn immediately.
@@ -526,6 +528,8 @@ pub struct ListingSettlement {
     pub is_co_funding: bool,
     pub amount_or_bps: u64,
     pub price: i128,
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
 }
 
 #[contracttype]
@@ -695,6 +699,10 @@ pub enum DataKey {
     RateRecord(Address, u32),
     // #866: optional default-insurance reserve integration
     InsuranceContract,
+    // Tranche integration (#1934)
+    TrancheContract,
+    TrancheFunded(u64),
+    TrancheDeployed(Address),
 }
 
 // #1620/#1621: per-holder yield accrual state. Kept in its own key enum
@@ -764,6 +772,33 @@ const SECONDARY_MARKET_CONTRACT: Symbol = symbol_short!("mkt_ctrt");
 // limit); pool keeps only the storage mutation, gated to this trusted caller,
 // mirroring market_settle_listing's pattern for secondary_market above.
 const RISK_CONTRACT: Symbol = symbol_short!("risk_ctr");
+
+/// Record of an invoice funded from tranche capital rather than pool liquidity (#1934).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrancheFundedInvoice {
+    pub token: Address,
+    pub principal: i128,
+    pub funded_at: u64,
+}
+
+#[contractclient(name = "TrancheContractClient")]
+pub trait TrancheContract {
+    fn fund_invoice_to_sme(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        sme: Address,
+        total_amount: i128,
+    ) -> (i128, i128);
+    fn repay_invoice_from_tranches(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        total_due: i128,
+        elapsed_secs: u64,
+    ) -> (i128, i128);
+}
 
 #[contractclient(name = "CreditScoreClient")]
 pub trait CreditScoreContract {
@@ -944,11 +979,13 @@ fn require_kyc_approved(env: &Env, investor: &Address) -> PoolResult<()> {
         .get(&DataKey::KycRequired)
         .unwrap_or(false);
     if kyc_required {
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         let status: KycStatus = env
             .storage()
             .persistent()
-            .get(&DataKey::InvestorKyc(investor.clone()))
+            .get(&kyc_key)
             .unwrap_or(KycStatus::NotRequested);
+        extend_investor_ttl(env, &kyc_key);
         match status {
             KycStatus::Approved => {}
             KycStatus::NotRequested => return Err(PoolError::KycNotRequested),
@@ -967,6 +1004,14 @@ fn set_funded_invoice_ttl(env: &Env, invoice_id: u64, is_completed: bool) {
     let key = DataKey::FundedInvoice(invoice_id);
     if env.storage().persistent().has(&key) {
         env.storage().persistent().extend_ttl(&key, ttl, ttl);
+    }
+}
+
+fn extend_investor_ttl(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, INVESTOR_DATA_TTL, INVESTOR_DATA_TTL);
     }
 }
 
@@ -1186,6 +1231,7 @@ fn update_investor_available(
     let pos_key = DataKey::InvestorPosition(investor.clone(), token.clone());
     let mut position: InvestorPosition =
         env.storage().persistent().get(&pos_key).unwrap_or_default();
+    extend_investor_ttl(env, &pos_key);
 
     if delta >= 0 {
         position.available = position
@@ -1202,6 +1248,7 @@ fn update_investor_available(
     }
 
     env.storage().persistent().set(&pos_key, &position);
+    extend_investor_ttl(env, &pos_key);
     Ok(())
 }
 
@@ -1266,18 +1313,18 @@ fn accrue_yield(
     token: &Address,
     reward_per_share: i128,
 ) -> PoolResult<YieldAccount> {
+    let snap_key = DataKey::InvestorRewardSnapshot(investor.clone(), token.clone());
     let snapshot: Option<i128> = env
         .storage()
         .persistent()
-        .get(&DataKey::InvestorRewardSnapshot(
-            investor.clone(),
-            token.clone(),
-        ));
+        .get(&snap_key);
+    extend_investor_ttl(env, &snap_key);
     let current = share_balance_of(env, token, investor)?;
+    let ykey = YieldKey::Account(investor.clone(), token.clone());
     let mut account: YieldAccount = match env
         .storage()
         .persistent()
-        .get(&YieldKey::Account(investor.clone(), token.clone()))
+        .get(&ykey)
     {
         Some(account) => account,
         // Holder that claimed under the old snapshot-only model: their
@@ -1287,6 +1334,7 @@ fn accrue_yield(
             pending: 0,
         },
     };
+    extend_investor_ttl(env, &ykey);
     let last_rps = snapshot.unwrap_or(reward_per_share);
     let eligible = account.recorded_shares.min(current).max(0);
     if eligible > 0 && reward_per_share > last_rps {
@@ -1311,13 +1359,14 @@ fn store_yield_account(
     reward_per_share: i128,
     account: &YieldAccount,
 ) {
-    env.storage().persistent().set(
-        &DataKey::InvestorRewardSnapshot(investor.clone(), token.clone()),
-        &reward_per_share,
-    );
+    let snap_key = DataKey::InvestorRewardSnapshot(investor.clone(), token.clone());
+    env.storage().persistent().set(&snap_key, &reward_per_share);
+    extend_investor_ttl(env, &snap_key);
+    let ykey = YieldKey::Account(investor.clone(), token.clone());
     env.storage()
         .persistent()
-        .set(&YieldKey::Account(investor.clone(), token.clone()), account);
+        .set(&ykey, account);
+    extend_investor_ttl(env, &ykey);
 }
 
 /// #1621: settles accrued yield into the holder's pending balance and
@@ -1605,26 +1654,6 @@ fn get_token_config(env: &Env, token: &Address) -> PoolResult<TokenConfig> {
         .ok_or(PoolError::StorageCorrupted)
 }
 
-fn normalize_to_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, divide down
-        amount / (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, multiply up
-        amount * (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
-fn denormalize_from_stroops(amount: i128, token_decimals: u32) -> i128 {
-    if token_decimals >= EXPECTED_DECIMALS {
-        // If token has more decimals than 7, multiply up
-        amount * (10i128.pow(token_decimals - EXPECTED_DECIMALS))
-    } else {
-        // If token has fewer decimals than 7, divide down
-        amount / (10i128.pow(EXPECTED_DECIMALS - token_decimals))
-    }
-}
-
 fn get_credit_score_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::CreditScoreContract)
 }
@@ -1637,42 +1666,80 @@ fn fee_tier_matches(tier: &FeeTier, principal: i128, score: u32) -> bool {
     principal >= tier.min_amount && principal <= tier.max_amount && score >= tier.min_credit_score
 }
 
+fn fee_tiers_overlap(a: &FeeTier, b: &FeeTier) -> bool {
+    a.min_amount <= b.max_amount && b.min_amount <= a.max_amount
+}
+
+fn validate_fee_tier_set(
+    env: &Env,
+    tier_ids: &Vec<u32>,
+    candidate_id: u32,
+    candidate: &FeeTier,
+) -> PoolResult<()> {
+    let mut prev: Option<FeeTier> = None;
+    for i in 0..tier_ids.len() {
+        let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+        if tier_id == candidate_id {
+            continue;
+        }
+        let tier: FeeTier = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeTier(tier_id))
+            .ok_or(PoolError::StorageCorrupted)?;
+        if tier.min_amount > tier.max_amount || tier.fee_bps > BPS_DENOM {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        if let Some(ref p) = prev {
+            if tier.min_amount < p.min_amount
+                || (tier.min_amount == p.min_amount && tier.min_credit_score < p.min_credit_score)
+            {
+                return Err(PoolError::InvalidFeeTier);
+            }
+        }
+        if fee_tiers_overlap(candidate, &tier) {
+            return Err(PoolError::InvalidFeeTier);
+        }
+        prev = Some(tier);
+    }
+    Ok(())
+}
+
 fn resolve_factoring_fee(
     env: &Env,
     config: &PoolConfig,
     principal: i128,
     sme: Address,
-    token: &Address,
+    _token: &Address,
 ) -> PoolResult<i128> {
     let mut fee_bps = config.factoring_fee_bps;
 
     if let Some(cs_contract) = get_credit_score_contract(env) {
         let credit_client = CreditScoreClient::new(env, &cs_contract);
-        let credit_data = credit_client.get_credit_score(&sme);
-        let tier_ids: Vec<u32> = env
-            .storage()
-            .instance()
-            .get(&DataKey::FeeTierIds)
-            .unwrap_or(Vec::new(env));
+        if let Ok(Ok(credit_data)) = credit_client.try_get_credit_score(&sme) {
+            let tier_ids: Vec<u32> = env
+                .storage()
+                .instance()
+                .get(&DataKey::FeeTierIds)
+                .unwrap_or(Vec::new(env));
 
-        for i in 0..tier_ids.len() {
-            let tier_id = tier_ids.get(i).expect("storage corrupted");
-            if let Some(tier) = env.storage().instance().get(&DataKey::FeeTier(tier_id)) {
+            for i in 0..tier_ids.len() {
+                let tier_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
+                let tier: FeeTier = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::FeeTier(tier_id))
+                    .ok_or(PoolError::StorageCorrupted)?;
                 if fee_tier_matches(&tier, principal, credit_data.score) {
                     fee_bps = tier.fee_bps;
                     break;
                 }
             }
         }
+        // On credit-score call failure, fall back to the configured default tier.
     }
 
-    // #367: Normalize principal to stroops for fee calculation
-    let token_config = get_token_config(env, token)?;
-    let normalized_principal = normalize_to_stroops(principal, token_config.decimals);
-    let normalized_fee = calculate_factoring_fee(normalized_principal, fee_bps)?;
-    // Denormalize fee back to token units
-    let fee = denormalize_from_stroops(normalized_fee, token_config.decimals);
-    Ok(fee)
+    calculate_factoring_fee(principal, fee_bps)
 }
 
 fn required_collateral(principal: i128, config: &CollateralConfig) -> i128 {
@@ -2770,6 +2837,7 @@ impl FundingPool {
             .persistent()
             .get(&investor_pos_key)
             .unwrap_or_default();
+        extend_investor_ttl(&env, &investor_pos_key);
 
         // Normalise deposit amount to USDC equivalent using stored exchange rate
         let rate_bps: u32 = env
@@ -2853,6 +2921,7 @@ impl FundingPool {
         env.storage()
             .persistent()
             .set(&investor_pos_key, &investor_position);
+        extend_investor_ttl(&env, &investor_pos_key);
 
         // Transfer deposited stablecoin LAST - interaction.
         let token_client = token::Client::new(&env, &token);
@@ -2923,14 +2992,13 @@ impl FundingPool {
         // #1647: no admin exemption — limits apply to every LP, including the
         // admin's own position. Emergency exits go through propose_operation.
         if config.withdrawal_cooldown_secs > 0 {
+            let last_key = DataKey::LastWithdrawalTime(investor.clone(), token.clone());
             let last: u64 = env
                 .storage()
                 .persistent()
-                .get(&DataKey::LastWithdrawalTime(
-                    investor.clone(),
-                    token.clone(),
-                ))
+                .get(&last_key)
                 .unwrap_or(0);
+            extend_investor_ttl(&env, &last_key);
             if now < last.saturating_add(config.withdrawal_cooldown_secs) {
                 return Err(PoolError::WithdrawalCooldownActive);
             }
@@ -3015,10 +3083,9 @@ impl FundingPool {
 
         // #244: record withdrawal timestamp
         if config.withdrawal_cooldown_secs > 0 {
-            env.storage().persistent().set(
-                &DataKey::LastWithdrawalTime(investor.clone(), token.clone()),
-                &now,
-            );
+            let last_key = DataKey::LastWithdrawalTime(investor.clone(), token.clone());
+            env.storage().persistent().set(&last_key, &now);
+            extend_investor_ttl(&env, &last_key);
         }
 
         // #532: verify pool has sufficient token balance before transfer
@@ -4240,6 +4307,159 @@ impl FundingPool {
         Ok(())
     }
 
+    /// Point the pool at its tranche contract (#1934). Admin only.
+    pub fn set_tranche_contract(env: Env, admin: Address, tranche: Address) -> Result<(), PoolError> {
+        admin.require_auth();
+        bump_instance(&env);
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::TrancheContract, &tranche);
+        Ok(())
+    }
+
+    /// Fund an invoice from tranche capital (#1934). The invoice checks match
+    /// `fund_invoice`, but the tranche contract pays the SME and the pool's own
+    /// liquidity (`TokenTotals`) is not touched. Tranche deployments are tracked per
+    /// token in `TrancheDeployed`, separate from pool accounting (#3a).
+    pub fn fund_invoice_via_tranches(
+        env: Env,
+        admin: Address,
+        invoice_id: u64,
+        principal: i128,
+        sme: Address,
+        due_date: u64,
+        token: Address,
+    ) -> Result<(), PoolError> {
+        admin.require_auth();
+        bump_instance(&env);
+        Self::require_not_paused(&env);
+        Self::require_admin(&env, &admin)?;
+
+        if principal <= 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+        if env.storage().persistent().has(&DataKey::TrancheFunded(invoice_id)) {
+            return Err(PoolError::DuplicateInvoiceId);
+        }
+        let accepted_tokens: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AcceptedTokens)
+            .ok_or(PoolError::NotInitialized)?;
+        let mut token_ok = false;
+        for i in 0..accepted_tokens.len() {
+            if accepted_tokens.get(i).ok_or(PoolError::StorageCorrupted)? == token {
+                token_ok = true;
+                break;
+            }
+        }
+        if !token_ok {
+            return Err(PoolError::TokenNotAccepted);
+        }
+        let now = env.ledger().timestamp();
+        if now >= due_date {
+            return Err(PoolError::InvoiceExpired);
+        }
+
+        let config = get_config_cached(&env)?;
+        let this_contract = env.current_contract_address();
+        let invoice_client = InvoiceContractClient::new(&env, &config.invoice_contract);
+        match invoice_client.try_get_authorized_pool() {
+            Ok(Ok(ref auth_pool)) if auth_pool == &this_contract => {}
+            _ => return Err(PoolError::InvoicePoolMismatch),
+        }
+        let invoice = invoice_client.get_invoice(&invoice_id);
+        if sme != invoice.owner {
+            return Err(PoolError::FundingSmeMismatch);
+        }
+        if due_date != invoice.due_date {
+            return Err(PoolError::FundingDueDateMismatch);
+        }
+        let remaining = invoice
+            .amount
+            .checked_sub(invoice.funded_amount)
+            .ok_or(PoolError::AmountOverflow)?;
+        if principal > remaining {
+            return Err(PoolError::FundingExceedsInvoice);
+        }
+
+        let tranche: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheContract)
+            .ok_or(PoolError::NotInitialized)?;
+
+        Self::non_reentrant_start(&env);
+        TrancheContractClient::new(&env, &tranche).fund_invoice_to_sme(&token, &invoice_id, &sme, &principal);
+        let _ = invoice_client.try_record_funding(&invoice_id, &principal, &this_contract);
+        env.storage().persistent().set(
+            &DataKey::TrancheFunded(invoice_id),
+            &TrancheFundedInvoice {
+                token: token.clone(),
+                principal,
+                funded_at: now,
+            },
+        );
+        let deployed: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheDeployed(token.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::TrancheDeployed(token.clone()),
+            &deployed.checked_add(principal).ok_or(PoolError::AmountOverflow)?,
+        );
+        env.events()
+            .publish((EVT, symbol_short!("tr_fund")), (invoice_id, token, principal));
+        Self::non_reentrant_end(&env);
+        Ok(())
+    }
+
+    /// Repay a tranche-funded invoice (#1934). The payer pays the pool, the pool
+    /// forwards the payment to the tranche contract, and the waterfall splits it.
+    /// This route only takes a full repayment (at least the principal).
+    fn repay_tranche_invoice(
+        env: &Env,
+        invoice_id: u64,
+        payer: Address,
+        amount: i128,
+        funded: TrancheFundedInvoice,
+    ) -> Result<(), PoolError> {
+        if amount < funded.principal {
+            return Err(PoolError::InvalidAmount);
+        }
+        let tranche: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheContract)
+            .ok_or(PoolError::NotInitialized)?;
+
+        Self::non_reentrant_start(env);
+        token::Client::new(env, &funded.token).transfer(&payer, &env.current_contract_address(), &amount);
+        let elapsed = env.ledger().timestamp().saturating_sub(funded.funded_at);
+        TrancheContractClient::new(env, &tranche).repay_invoice_from_tranches(
+            &funded.token,
+            &invoice_id,
+            &amount,
+            &elapsed,
+        );
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TrancheFunded(invoice_id));
+        let deployed: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrancheDeployed(funded.token.clone()))
+            .unwrap_or(0);
+        env.storage().instance().set(
+            &DataKey::TrancheDeployed(funded.token.clone()),
+            &deployed.checked_sub(funded.principal).ok_or(PoolError::AmountOverflow)?,
+        );
+        env.events()
+            .publish((EVT, symbol_short!("tr_repay")), (invoice_id, funded.token.clone(), amount));
+        Self::non_reentrant_end(env);
+        Ok(())
+    }
+
     pub fn repay_invoice(
         env: Env,
         invoice_id: u64,
@@ -4248,6 +4468,13 @@ impl FundingPool {
     ) -> Result<(), PoolError> {
         payer.require_auth();
         bump_instance(&env);
+        if let Some(funded) = env
+            .storage()
+            .persistent()
+            .get::<_, TrancheFundedInvoice>(&DataKey::TrancheFunded(invoice_id))
+        {
+            return Self::repay_tranche_invoice(&env, invoice_id, payer, amount, funded);
+        }
         // #779: repayment is explicitly exempt from the pause guard — see
         // the policy note on `pause()`.
         Self::repay_invoice_request(&env, invoice_id, payer, amount)
@@ -5238,12 +5465,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
@@ -5770,9 +5998,11 @@ impl FundingPool {
         } else {
             KycStatus::Rejected
         };
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::InvestorKyc(investor.clone()), &status);
+            .set(&kyc_key, &status);
+        extend_investor_ttl(&env, &kyc_key);
         env.events().publish(
             (EVT, symbol_short!("ac_kycset")),
             (access_control, investor, approved),
@@ -6316,12 +6546,13 @@ impl FundingPool {
             .unwrap_or(Vec::new(&env));
         let mut found = false;
         for i in 0..tier_ids.len() {
-            let existing_id = tier_ids.get(i).expect("storage corrupted");
+            let existing_id = tier_ids.get(i).ok_or(PoolError::StorageCorrupted)?;
             if existing_id == tier_id {
                 found = true;
                 break;
             }
         }
+        validate_fee_tier_set(&env, &tier_ids, tier_id, &tier)?;
         if !found {
             tier_ids.push_back(tier_id);
             env.storage()
@@ -7903,33 +8134,38 @@ impl FundingPool {
         invoice_contract: Address,
         invoice_id: u64,
         new_due_date: u64,
-    ) {
+    ) -> Result<(), PoolError> {
         invoice_contract.require_auth();
         bump_instance(&env);
 
         Self::non_reentrant_start(&env);
 
-        let config: PoolConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::Config)
-            .expect("not initialized");
+        let config: PoolConfig = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::non_reentrant_end(&env);
+                return Err(PoolError::NotInitialized);
+            }
+        };
         if invoice_contract != config.invoice_contract {
             Self::non_reentrant_end(&env);
-            panic_with_error!(&env, PoolError::Unauthorized);
+            return Err(PoolError::Unauthorized);
         }
 
-        let mut record: FundedInvoice = env
+        let mut record: FundedInvoice = match env
             .storage()
             .persistent()
             .get(&DataKey::FundedInvoice(invoice_id))
-            .unwrap_or_else(|| {
+        {
+            Some(r) => r,
+            None => {
                 Self::non_reentrant_end(&env);
-                panic_with_error!(&env, PoolError::InvoiceNotFound)
-            });
+                return Err(PoolError::InvoiceNotFound);
+            }
+        };
         if new_due_date <= record.due_date {
             Self::non_reentrant_end(&env);
-            panic_with_error!(&env, PoolError::InvalidAmount);
+            return Err(PoolError::InvalidAmount);
         }
 
         let old_due_date = record.due_date;
@@ -7948,6 +8184,7 @@ impl FundingPool {
                 env.ledger().timestamp(),
             ),
         );
+        Ok(())
     }
 
     fn require_admin(env: &Env, admin: &Address) -> PoolResult<()> {
@@ -8271,9 +8508,11 @@ impl FundingPool {
         } else {
             KycStatus::Rejected
         };
+        let kyc_key = DataKey::InvestorKyc(investor.clone());
         env.storage()
             .persistent()
-            .set(&DataKey::InvestorKyc(investor.clone()), &status);
+            .set(&kyc_key, &status);
+        extend_investor_ttl(&env, &kyc_key);
         env.events()
             .publish((EVT, symbol_short!("kyc_set")), (admin, investor, approved));
         Ok(())
@@ -8758,6 +8997,8 @@ impl FundingPool {
             is_co_funding,
             amount_or_bps,
             price,
+            fee_bps,
+            treasury,
         } = settlement;
         market.require_auth();
         let authorized_market: Address = env
@@ -8915,16 +9156,57 @@ impl FundingPool {
             // + mint by the pool, which administers the share token), after
             // settling both sides' accrued yield (#1621), and keep the
             // pool-internal `available` bookkeeping in the same share units.
+            if fee_bps > 100 {
+                return Err(PoolError::InvalidAmount);
+            }
+            let fee_shares = price_shares
+                .checked_mul(fee_bps as i128)
+                .and_then(|v| v.checked_div(10_000))
+                .ok_or(PoolError::AmountOverflow)?;
+            let seller_shares = price_shares
+                .checked_sub(fee_shares)
+                .ok_or(PoolError::AmountOverflow)?;
+            let treasury_addr = if fee_shares > 0 {
+                Some(treasury.ok_or(PoolError::InvalidAmount)?)
+            } else {
+                treasury
+            };
+
             settle_yield(&env, &buyer, &token, tt.reward_per_share, -price_shares)?;
-            settle_yield(&env, &seller, &token, tt.reward_per_share, price_shares)?;
+            settle_yield(&env, &seller, &token, tt.reward_per_share, seller_shares)?;
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                settle_yield(&env, &fee_recipient, &token, tt.reward_per_share, fee_shares)?;
+            }
+
             let mut burn_args = Vec::new(&env);
             burn_args.push_back(buyer.clone().into_val(&env));
             burn_args.push_back(price_shares.into_val(&env));
             let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "burn"), burn_args);
-            let mut mint_args = Vec::new(&env);
-            mint_args.push_back(seller.clone().into_val(&env));
-            mint_args.push_back(price_shares.into_val(&env));
-            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_args);
+
+            let mut mint_seller_args = Vec::new(&env);
+            mint_seller_args.push_back(seller.clone().into_val(&env));
+            mint_seller_args.push_back(seller_shares.into_val(&env));
+            let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_seller_args);
+            if fee_shares > 0 {
+                let fee_recipient = treasury_addr.clone().ok_or(PoolError::InvalidAmount)?;
+                let mut mint_fee_args = Vec::new(&env);
+                mint_fee_args.push_back(fee_recipient.clone().into_val(&env));
+                mint_fee_args.push_back(fee_shares.into_val(&env));
+                let _: () = env.invoke_contract(&share_token, &Symbol::new(&env, "mint"), mint_fee_args);
+
+                let treasury_pos_key = DataKey::InvestorPosition(fee_recipient.clone(), token.clone());
+                let mut treasury_pos: InvestorPosition = env
+                    .storage()
+                    .persistent()
+                    .get(&treasury_pos_key)
+                    .unwrap_or_default();
+                treasury_pos.available = treasury_pos
+                    .available
+                    .checked_add(fee_shares)
+                    .ok_or(PoolError::AmountOverflow)?;
+                env.storage().persistent().set(&treasury_pos_key, &treasury_pos);
+            }
 
             buyer_pos.available = buyer_pos
                 .available
@@ -8934,13 +9216,13 @@ impl FundingPool {
 
             seller_pos.available = seller_pos
                 .available
-                .checked_add(price_shares)
+                .checked_add(seller_shares)
                 .ok_or(PoolError::AmountOverflow)?;
             env.storage().persistent().set(&seller_pos_key, &seller_pos);
 
             env.events().publish(
                 (EVT, symbol_short!("mkt_stl")),
-                (invoice_id, seller.clone(), buyer.clone(), price),
+                (invoice_id, seller.clone(), buyer.clone(), price, fee_shares),
             );
             Ok(())
         })

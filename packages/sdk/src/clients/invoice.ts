@@ -12,6 +12,10 @@ export interface CreateInvoiceParams {
   dueDate: number;
   description: string;
   verificationHash?: string;
+  /** Document hash stored as the invoice verification hash; routes to create_invoice_with_metadata. */
+  documentHash?: string;
+  /** Optional ipfs://, ar:// or https:// metadata URI; routes to create_invoice_with_metadata. */
+  metadataUri?: string;
   onProgress?: (progress: TransactionProgress) => void;
 }
 
@@ -80,6 +84,25 @@ export class InvoiceClient extends BaseClient {
   }
 
   async createInvoice(params: CreateInvoiceParams): Promise<string> {
+    // Callers that pass no metadata keep the original call shape.
+    if (params.metadataUri !== undefined || params.documentHash !== undefined) {
+      return this.buildAndSendTx(
+        params.owner,
+        'create_invoice_with_metadata',
+        [
+          new Address(params.owner).toScVal(),
+          nativeToScVal(params.debtor, { type: 'string' }),
+          nativeToScVal(params.amount, { type: 'i128' }),
+          nativeToScVal(params.dueDate, { type: 'u64' }),
+          nativeToScVal(params.description, { type: 'string' }),
+          nativeToScVal(params.documentHash || '', { type: 'string' }),
+          params.metadataUri
+            ? nativeToScVal(params.metadataUri, { type: 'string' })
+            : xdr.ScVal.scvVoid(),
+        ],
+        params.onProgress,
+      );
+    }
     return this.buildAndSendTx(
       params.owner,
       'create_invoice',

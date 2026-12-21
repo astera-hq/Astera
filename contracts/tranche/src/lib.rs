@@ -13,7 +13,7 @@ use errors::TrancheError;
 use events::{CONFIG, EVT, OPENED};
 use state::{DataKey, TrancheAccounting, TrancheClass, TrancheConfig, TranchePool};
 
-use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env};
+use soroban_sdk::{contract, contractimpl, panic_with_error, token, Address, Env};
 
 const REENTRANCY_GUARD: u64 = 1;
 
@@ -34,6 +34,45 @@ pub struct TrancheContract;
 
 #[contractimpl]
 impl TrancheContract {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     fn non_reentrant_start(env: &Env) {
         if env.storage().instance().has(&DataKey::NonReentrantKey) {
             panic_with_error!(env, TrancheError::ReentrancyDetected);
@@ -371,5 +410,61 @@ impl TrancheContract {
         let result = funding::fund_invoice_from_tranches(&env, token, invoice_id, total_amount);
         Self::non_reentrant_end(&env);
         (result.senior_amount, result.junior_amount)
+    }
+
+    /// Set the pool contract that may fund invoices and receive repayments (#1934). Admin only.
+    pub fn set_pool_caller(env: Env, caller: Address) {
+        Self::bump_instance(&env);
+        Self::require_admin_auth(&env);
+        env.storage().instance().set(&DataKey::PoolCaller, &caller);
+    }
+
+    /// The configured pool caller. Panics if none is set.
+    fn pool_caller(env: &Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&DataKey::PoolCaller)
+            .unwrap_or_else(|| panic!("pool caller not set"))
+    }
+
+    /// Fund an invoice from tranche capital and send the principal to the SME (#1934).
+    /// Only the pool caller may call this. Returns (senior, junior) amounts drawn.
+    pub fn fund_invoice_to_sme(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        sme: Address,
+        total_amount: i128,
+    ) -> (i128, i128) {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        Self::pool_caller(&env).require_auth();
+        Self::non_reentrant_start(&env);
+        let split = funding::fund_invoice_from_tranches(&env, token.clone(), invoice_id, total_amount);
+        token::Client::new(&env, &token).transfer(&env.current_contract_address(), &sme, &total_amount);
+        Self::non_reentrant_end(&env);
+        (split.senior_amount, split.junior_amount)
+    }
+
+    /// Repay a tranche-funded invoice (#1934). The pool caller pays `total_due` into
+    /// the tranche contract and the waterfall splits it between senior and junior.
+    /// Returns (senior, junior) amounts earned.
+    pub fn repay_invoice_from_tranches(
+        env: Env,
+        token: Address,
+        invoice_id: u64,
+        total_due: i128,
+        elapsed_secs: u64,
+    ) -> (i128, i128) {
+        Self::bump_instance(&env);
+        Self::require_not_paused(&env);
+        let payer = Self::pool_caller(&env);
+        payer.require_auth();
+        Self::non_reentrant_start(&env);
+        token::Client::new(&env, &token).transfer(&payer, &env.current_contract_address(), &total_due);
+        let (senior, junior) =
+            repayment::distribute_waterfall_repayment(&env, token, invoice_id, total_due, elapsed_secs);
+        Self::non_reentrant_end(&env);
+        (senior, junior)
     }
 }
