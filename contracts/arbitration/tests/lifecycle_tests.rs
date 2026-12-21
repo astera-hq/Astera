@@ -222,3 +222,184 @@ fn test_full_dispute_lifecycle_resolves_and_settles_jurors() {
     assert!(majority_info.stake_amount > min_stake);
     assert_eq!(majority_info.cases_served, 1);
 }
+
+#[test]
+fn test_tied_jury_vote_resolves_as_pending() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, stake_token, invoice_id, min_stake) = setup(&env);
+
+    let jurors = register_jurors(&env, &client, &stake_token, min_stake, 2);
+
+    let claimant = Address::generate(&env);
+    let respondent = Address::generate(&env);
+    let case_id = client.open_case(&invoice_id, &42u64, &claimant, &respondent, &50_000i128);
+
+    client.submit_evidence(
+        &case_id,
+        &claimant,
+        &String::from_str(&env, "claimant-evidence.pdf#hash"),
+    );
+    client.submit_evidence(
+        &case_id,
+        &respondent,
+        &String::from_str(&env, "respondent-evidence.pdf#hash"),
+    );
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 3 * 24 * 60 * 60 + 1);
+    client.select_jurors(&case_id);
+
+    let votes = [true, false];
+    let mut salts: soroban_sdk::Vec<BytesN<32>> = soroban_sdk::Vec::new(&env);
+    for i in 0u8..2 {
+        salts.push_back(salt_for(&env, i + 1));
+    }
+
+    for i in 0..2u32 {
+        let juror = jurors.get(i).unwrap();
+        let salt = salts.get(i).unwrap();
+        let hash = commit_hash(&env, votes[i as usize], &salt);
+        client.commit_vote(&case_id, &juror, &hash);
+    }
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 2 * 24 * 60 * 60 + 1);
+
+    for i in 0..2u32 {
+        let juror = jurors.get(i).unwrap();
+        let salt = salts.get(i).unwrap();
+        client.reveal_vote(&case_id, &juror, &votes[i as usize], &salt);
+    }
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 2 * 24 * 60 * 60 + 1);
+    client.finalize_case(&case_id);
+
+    let case = client.get_case(&case_id).unwrap();
+    assert_eq!(case.status, CaseStatus::Resolved);
+    assert_eq!(case.resolution, DisputeResolution::Pending);
+}
+
+/// #1978: Tests the scenario where call_invoice_resolve fails on the first call
+/// and is retried. Uses a mock invoice contract that can be configured to fail.
+#[contract]
+pub struct MockInvoiceForRetry;
+
+const FAIL_ONCE: Symbol = symbol_short!("fail");
+const RESOLVE_CALL_COUNT: Symbol = symbol_short!("calls");
+
+#[contractimpl]
+impl MockInvoiceForRetry {
+    pub fn arbitration_resolve_dispute(
+        env: Env,
+        arbitration: Address,
+        id: u64,
+        outcome: DisputeResolution,
+    ) {
+        arbitration.require_auth();
+        let fail_once: bool = env.storage().instance().get(&FAIL_ONCE).unwrap_or(false);
+        let call_count: u32 = env.storage().instance().get(&RESOLVE_CALL_COUNT).unwrap_or(0);
+        env.storage().instance().set(&RESOLVE_CALL_COUNT, &(call_count + 1));
+
+        if fail_once && call_count == 0 {
+            panic!("first call_invoice_resolve fails");
+        }
+        env.storage().instance().set(&LAST_ID, &id);
+        env.storage().instance().set(&LAST_OUT, &outcome);
+    }
+
+    pub fn get_last(env: Env) -> (u64, DisputeResolution) {
+        (
+            env.storage().instance().get(&LAST_ID).unwrap_or(0),
+            env.storage()
+                .instance()
+                .get(&LAST_OUT)
+                .unwrap_or(DisputeResolution::Pending),
+        )
+    }
+
+    pub fn set_fail_once(env: Env, fails: bool) {
+        env.storage().instance().set(&FAIL_ONCE, &fails);
+    }
+
+    pub fn get_resolve_call_count(env: Env) -> u32 {
+        env.storage().instance().get(&RESOLVE_CALL_COUNT).unwrap_or(0)
+    }
+}
+
+#[test]
+fn test_failed_resolution_retry_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let stake_token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let invoice_id = env.register(MockInvoiceForRetry, ());
+    let min_stake = 1_000i128;
+
+    let contract_id = env.register(ArbitrationContract, ());
+    let client = ArbitrationContractClient::new(&env, &contract_id);
+    client.initialize(&admin, &invoice_id, &stake_token, &min_stake);
+
+    let invoice_client = MockInvoiceForRetryClient::new(&env, &invoice_id);
+    invoice_client.set_fail_once(&true);
+
+    let jurors = register_jurors(&env, &client, &stake_token, min_stake, 3);
+
+    let claimant = Address::generate(&env);
+    let respondent = Address::generate(&env);
+    let case_id = client.open_case(&invoice_id, &99u64, &claimant, &respondent, &50_000i128);
+
+    client.submit_evidence(
+        &case_id,
+        &claimant,
+        &String::from_str(&env, "evidence1.pdf#hash"),
+    );
+    client.submit_evidence(
+        &case_id,
+        &respondent,
+        &String::from_str(&env, "evidence2.pdf#hash"),
+    );
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 3 * 24 * 60 * 60 + 1);
+    client.select_jurors(&case_id);
+
+    let votes = [true, true, false];
+    let mut salts: soroban_sdk::Vec<BytesN<32>> = soroban_sdk::Vec::new(&env);
+    for i in 0u8..3 {
+        salts.push_back(salt_for(&env, i + 1));
+    }
+
+    for i in 0..3u32 {
+        let juror = jurors.get(i).unwrap();
+        let salt = salts.get(i).unwrap();
+        let hash = commit_hash(&env, votes[i as usize], &salt);
+        client.commit_vote(&case_id, &juror, &hash);
+    }
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 2 * 24 * 60 * 60 + 1);
+
+    for i in 0..3u32 {
+        let juror = jurors.get(i).unwrap();
+        let salt = salts.get(i).unwrap();
+        client.reveal_vote(&case_id, &juror, &votes[i as usize], &salt);
+    }
+
+    env.ledger()
+        .with_mut(|l| l.timestamp += 2 * 24 * 60 * 60 + 1);
+    client.finalize_case(&case_id);
+
+    let case = client.get_case(&case_id).unwrap();
+    assert_eq!(case.status, CaseStatus::Resolved);
+    assert_eq!(case.resolution, DisputeResolution::InFavorOfDebtor);
+
+    let (last_id, last_out) = invoice_client.get_last();
+    assert_eq!(last_id, 99u64);
+    assert_eq!(last_out, DisputeResolution::InFavorOfDebtor);
+    assert_eq!(invoice_client.get_resolve_call_count(), 2, "first call failed, second succeeded");
+}

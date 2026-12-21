@@ -869,3 +869,134 @@ fn run_migration_rejects_non_admin() {
     assert_eq!(r.unwrap_err().unwrap(), PoolError::Unauthorized);
     assert_eq!(migration_version(&f), 0);
 }
+
+// ───── Seizure after partial repayment with write-off validation (#1980) ─────
+
+#[test]
+fn seizure_after_partial_repayment_validates_total_writeoff_once() {
+    // #1980: Partially repay an invoice, default it, seize collateral, then run
+    // every write-off path. Assert that the total written off equals the
+    // outstanding principal exactly once.
+    let f = setup();
+    post_collateral(&f);
+    f.fund();
+
+    // Partial repayment: pay half of the principal
+    f.pool.repay_invoice(&INVOICE_ID, &f.sme, &(PRINCIPAL / 2));
+
+    let after_repay = f.pool.get_token_totals(&f.usdc);
+    assert_eq!(after_repay.total_deployed, PRINCIPAL / 2, "half remains deployed");
+
+    // Mark as defaulted
+    f.invoice.set_defaulted(&true);
+
+    // Liquidate the invoice (which triggers write-off of remaining outstanding)
+    f.pool.liquidate_invoice(&f.admin, &INVOICE_ID);
+
+    let after_liquidation = f.pool.get_token_totals(&f.usdc);
+
+    // The outstanding principal after partial repayment should be written off exactly once
+    let expected_outstanding = PRINCIPAL / 2;
+    let net_loss = after_repay.pool_value - after_liquidation.pool_value;
+
+    assert_eq!(
+        net_loss, expected_outstanding,
+        "loss equals outstanding principal exactly once"
+    );
+    assert_eq!(
+        after_liquidation.total_deployed, 0,
+        "nothing remains deployed after write-off"
+    );
+
+    // Try seizing collateral if still available
+    let collateral_before = f.pool.get_collateral_deposit(&INVOICE_ID);
+    if let Some(dep) = collateral_before {
+        if !dep.settled {
+            f.pool.seize_collateral(&f.admin, &INVOICE_ID);
+            let collateral_after = f.pool.get_collateral_deposit(&INVOICE_ID);
+            assert!(collateral_after.is_some());
+            assert!(collateral_after.unwrap().settled, "collateral is settled after seizure");
+        }
+    }
+
+    // Verify accounting is consistent
+    let final_totals = f.pool.get_token_totals(&f.usdc);
+    assert_eq!(
+        final_totals.total_deployed + final_totals.pool_value,
+        DEPOSIT,
+        "total deployed + NAV = deposit (accounting conserved)"
+    );
+}
+
+// ────── Deposit after full write-off with share dilution check (#1983) ───────
+
+#[test]
+fn deposit_after_full_writeoff_does_not_dilute_new_depositor() {
+    // #1983: Write off the whole pool so pool_value == 0 while shares are
+    // outstanding, then deposit. Assert that the new depositor's claim is not
+    // diluted by the stale shares.
+    let f = setup();
+
+    // Create and fund a large invoice that will cause full write-off
+    let large_invoice_id = 999u64;
+    let large_amount = DEPOSIT; // Write off the entire pool
+    f.invoice.set_invoice(
+        &large_invoice_id,
+        &InvoiceRecord {
+            owner: f.sme.clone(),
+            amount: large_amount,
+            due_date: f.due_date,
+            funded_amount: 0,
+            status: InvoiceStatus::Verified,
+        },
+    );
+
+    // Fund the large invoice from the pool
+    f.pool.fund_invoice(
+        &f.admin,
+        &large_invoice_id,
+        &DEPOSIT,
+        &f.sme,
+        &f.due_date,
+        &f.usdc,
+    );
+
+    let deployed = f.pool.get_token_totals(&f.usdc);
+    assert_eq!(deployed.total_deployed, DEPOSIT, "all funds deployed");
+    assert_eq!(deployed.pool_value, 0, "pool_value is 0 (unused funds)");
+
+    // Now default and liquidate the invoice - this will write off the full amount
+    f.invoice.set_defaulted(&true);
+    f.pool.liquidate_invoice(&f.admin, &large_invoice_id);
+
+    let after_writeoff = f.pool.get_token_totals(&f.usdc);
+    assert_eq!(after_writeoff.total_deployed, 0, "all written off");
+    assert_eq!(after_writeoff.pool_value, 0, "pool_value is still 0");
+
+    // New deposit should give the new depositor fair share
+    let new_depositor = Address::generate(&f.env);
+    token::StellarAssetClient::new(&f.env, &f.usdc).mint(&new_depositor, &DEPOSIT);
+    f.pool.deposit(&new_depositor, &f.usdc, &DEPOSIT, &None);
+
+    let final_totals = f.pool.get_token_totals(&f.usdc);
+    assert_eq!(
+        final_totals.pool_value, DEPOSIT,
+        "new deposit becomes new pool value"
+    );
+
+    // Check new depositor's share is not diluted
+    let new_shares = f.share.balance(&f.env, new_depositor.clone());
+    let total_shares = f.share.total_supply(&f.env);
+
+    // New depositor should have all the shares after the write-off
+    // (the old shares from before represent 0% of the pool now)
+    let old_depositor_shares = f.share.balance(&f.env, f.lp.clone());
+    assert_eq!(
+        new_shares, total_shares,
+        "new depositor holds 100% of shares after old pool was written off"
+    );
+    assert_eq!(
+        old_depositor_shares, 0,
+        "original depositor's shares are worth 0"
+    );
+}
