@@ -79,6 +79,8 @@ pub struct LeaderboardEntry {
 
 #[contracttype]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     Pool,
     Initialized,
@@ -207,6 +209,45 @@ pub struct ReferralContract;
 
 #[contractimpl]
 impl ReferralContract {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        require_admin(&env, &admin);
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        require_admin(&env, &admin);
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        require_admin(&env, &admin);
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     pub fn initialize(env: Env, admin: Address, pool: Address) {
         admin.require_auth();
         if env.storage().instance().has(&DataKey::Initialized) {
@@ -549,19 +590,31 @@ impl ReferralContract {
         // (never overpaying the referrer) is the safe direction.
         let calculated_reward = fee_amount.saturating_mul(bps as i128) / BPS_DENOM;
         let cap_key = DataKey::LifetimeRewardCap(token.clone());
-        let Some(cap) = env.storage().persistent().get::<DataKey, i128>(&cap_key) else {
-            return 0;
+        let cap = env.storage().persistent().get::<DataKey, i128>(&cap_key);
+        let (reward, accrued_key, accrued) = match cap {
+            Some(cap) => {
+                let accrued_key = DataKey::RefereeRewardAccrued(referee.clone(), token.clone());
+                let accrued: i128 = env.storage().persistent().get(&accrued_key).unwrap_or(0);
+                let remaining = cap.saturating_sub(accrued).max(0);
+                let reward = calculated_reward.min(remaining);
+                if reward < calculated_reward {
+                    env.events().publish(
+                        (EVT, symbol_short!("clipped")),
+                        (
+                            referee.clone(),
+                            referrer.clone(),
+                            token.clone(),
+                            calculated_reward,
+                            reward,
+                        ),
+                    );
+                }
+                (reward, Some(accrued_key), Some(accrued))
+            }
+            None => (calculated_reward, None, None),
         };
-        let accrued_key = DataKey::RefereeRewardAccrued(referee, token.clone());
-        let accrued: i128 = env
-            .storage()
-            .persistent()
-            .get(&accrued_key)
-            .unwrap_or(0);
-        let remaining = cap.saturating_sub(accrued).max(0);
-        let reward = calculated_reward.min(remaining);
         if reward > 0 {
-            let reward_key = DataKey::PendingReward(referrer.clone(), token);
+            let reward_key = DataKey::PendingReward(referrer.clone(), token.clone());
             let pending: i128 = env.storage().persistent().get(&reward_key).unwrap_or(0);
             let new_pending = pending
                 .checked_add(reward)
@@ -570,12 +623,14 @@ impl ReferralContract {
             env.storage()
                 .persistent()
                 .extend_ttl(&reward_key, REGISTRY_TTL, REGISTRY_TTL);
-            env.storage()
-                .persistent()
-                .set(&accrued_key, &accrued.saturating_add(reward));
-            env.storage()
-                .persistent()
-                .extend_ttl(&accrued_key, REGISTRY_TTL, REGISTRY_TTL);
+            if let (Some(accrued_key), Some(accrued)) = (accrued_key, accrued) {
+                env.storage()
+                    .persistent()
+                    .set(&accrued_key, &accrued.saturating_add(reward));
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&accrued_key, REGISTRY_TTL, REGISTRY_TTL);
+            }
             bump_instance(&env);
             env.events()
                 .publish((EVT, symbol_short!("accrued")), (referrer, reward));

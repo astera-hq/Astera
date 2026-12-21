@@ -4,6 +4,8 @@ import { useState } from 'react';
 import toast from 'react-hot-toast';
 import { mutate } from 'swr';
 import { useStore } from '@/lib/store';
+import ProtocolPausedBanner from '@/components/ProtocolPausedBanner';
+import { useProtocolPaused } from '@/hooks/useProtocolPaused';
 import { Skeleton } from '@/components/Skeleton';
 import { parseStellarAddress } from '@/lib/types';
 import type { CoFundingRound } from '@/lib/types';
@@ -22,6 +24,8 @@ const STATUS_STYLES: Record<CoFundingRound['status'], string> = {
 
 export default function CoFundingPage() {
   const { wallet } = useStore();
+  const protocolPaused = useProtocolPaused();
+  const pauseBlocksActions = protocolPaused === true;
   const t = useTranslations('CoFunding');
   const [txLoading, setTxLoading] = useState(false);
   const trackedSubmit = UseTrackTransaction('Co-Funding');
@@ -127,6 +131,7 @@ export default function CoFundingPage() {
 
   return (
     <div className="max-w-5xl space-y-8">
+      <ProtocolPausedBanner paused={protocolPaused} />
       <div>
         <h1 className="text-3xl font-bold mb-2">{t('title')}</h1>
         <p className="text-brand-muted text-sm">
@@ -203,12 +208,12 @@ export default function CoFundingPage() {
                           [round.invoiceId]: e.target.value,
                         }))
                       }
-                      disabled={!wallet.connected || txLoading}
+                      disabled={pauseBlocksActions || !wallet.connected || txLoading}
                       className="flex-1 bg-brand-dark border border-brand-border rounded-xl px-4 py-2.5 text-white placeholder-brand-muted focus:outline-none focus:border-brand-gold text-sm disabled:opacity-50"
                     />
                     <button
                       type="submit"
-                      disabled={!wallet.connected || txLoading}
+                      disabled={pauseBlocksActions || !wallet.connected || txLoading}
                       className="px-5 py-2.5 bg-brand-gold text-brand-dark rounded-xl text-sm font-semibold hover:bg-brand-amber transition-colors disabled:opacity-50"
                     >
                       {t('commit')}
@@ -268,7 +273,7 @@ export default function CoFundingPage() {
                           {round?.status === 'Open' && (
                             <button
                               onClick={() => handleWithdrawCommitment(pos.invoiceId)}
-                              disabled={txLoading}
+                              disabled={pauseBlocksActions || txLoading}
                               className="px-3 py-1.5 bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg text-xs font-semibold hover:bg-red-500/30 transition-colors disabled:opacity-50"
                             >
                               {t('withdraw')}
@@ -280,7 +285,7 @@ export default function CoFundingPage() {
                                 setTransferTarget(pos.invoiceId);
                                 setTransferBps(String(pos.bps));
                               }}
-                              disabled={txLoading}
+                              disabled={pauseBlocksActions || txLoading}
                               className="px-3 py-1.5 bg-brand-dark border border-brand-border rounded-lg text-xs font-semibold hover:bg-brand-border transition-colors disabled:opacity-50"
                             >
                               {t('transfer')}
@@ -336,7 +341,7 @@ export default function CoFundingPage() {
             </div>
             <button
               type="submit"
-              disabled={txLoading}
+              disabled={pauseBlocksActions || txLoading}
               className="w-full py-2.5 bg-brand-gold text-brand-dark rounded-xl text-sm font-semibold hover:bg-brand-amber transition-colors disabled:opacity-50"
             >
               {txLoading ? t('processing') : t('transferShare')}

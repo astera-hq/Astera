@@ -91,6 +91,8 @@ struct PoolListingSettlement {
     pub is_co_funding: bool,
     pub amount_or_bps: u64,
     pub price: i128,
+    pub fee_bps: u32,
+    pub treasury: Option<Address>,
 }
 
 const SECS_PER_DAY: u64 = 86_400;
@@ -137,6 +139,10 @@ pub enum MarketError {
     InvalidExpiry = 15,
     /// A reentrancy guard is already held; the entrypoint is being re-entered.
     Reentrancy = 16,
+    InvalidFeeBps = 17,
+    NoPendingFeeBps = 18,
+    FeeBpsTimelockNotExpired = 19,
+    TreasuryNotConfigured = 20,
 }
 
 #[contracttype]
@@ -273,11 +279,17 @@ pub struct LiquidityForecastPoint {
 
 #[contracttype]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     PoolContract,
     Initialized,
     Paused,
     ReentrancyGuard,
+    TradeFeeBps,
+    Treasury,
+    ProposedTradeFeeBps,
+    FeeBpsScheduledAt,
 }
 
 const LISTING_DATA: Symbol = symbol_short!("lst_data");
@@ -305,6 +317,8 @@ const MAX_MATCHES_PER_CALL: u32 = 10;
 // 7-decimal stroop convention) so fill prices for partial quantities don't
 // need fractional arithmetic.
 const PRICE_SCALE: i128 = 10_000_000;
+const MAX_TRADE_FEE_BPS: u32 = 100;
+const FEE_TIMELOCK_SECS: u64 = 24 * 60 * 60;
 
 fn require_not_paused(env: &Env) {
     if env
@@ -352,19 +366,28 @@ fn bump_instance(env: &Env) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
-// #1364: extend the listing-map TTL after every write so open order book
-// entries cannot be archived while a counterparty still believes them live.
-fn extend_listing_ttl(env: &Env) {
-    env.storage()
-        .persistent()
-        .extend_ttl(&LISTING_DATA, LISTING_TTL, LISTING_TTL);
+fn listing_key(id: u64) -> (Symbol, u64) {
+    (LISTING_DATA, id)
 }
 
-// #1364: same as above for the order map (orders + fill state).
-fn extend_order_ttl(env: &Env) {
-    env.storage()
-        .persistent()
-        .extend_ttl(&ORDER_DATA, ORDER_TTL, ORDER_TTL);
+fn order_key(id: u64) -> (Symbol, u64) {
+    (ORDER_DATA, id)
+}
+
+// Extend TTL for a single listing record.
+fn extend_listing_ttl(env: &Env, listing_id: u64) {
+    let key = listing_key(listing_id);
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().extend_ttl(&key, LISTING_TTL, LISTING_TTL);
+    }
+}
+
+// Extend TTL for a single order record.
+fn extend_order_ttl(env: &Env, order_id: u64) {
+    let key = order_key(order_id);
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().extend_ttl(&key, ORDER_TTL, ORDER_TTL);
+    }
 }
 
 /// Combines an invoice id and listing kind into a single order-book key —
@@ -387,32 +410,33 @@ fn book_side_symbol(side: &OrderSide) -> Symbol {
 }
 
 fn load_order(env: &Env, order_id: u64) -> Option<Order> {
-    let all: Map<u64, Order> = env
-        .storage()
-        .persistent()
-        .get(&ORDER_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.get(order_id)
+    let key = order_key(order_id);
+    let order: Option<Order> = env.storage().persistent().get(&key);
+    if order.is_some() {
+        extend_order_ttl(env, order_id);
+    }
+    order
 }
 
 fn load_listing(env: &Env, listing_id: u64) -> Option<Listing> {
-    let all: Map<u64, Listing> = env
-        .storage()
-        .persistent()
-        .get(&LISTING_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.get(listing_id)
+    let key = listing_key(listing_id);
+    let listing: Option<Listing> = env.storage().persistent().get(&key);
+    if listing.is_some() {
+        extend_listing_ttl(env, listing_id);
+    }
+    listing
 }
 
 fn save_order(env: &Env, order: &Order) {
-    let mut all: Map<u64, Order> = env
-        .storage()
-        .persistent()
-        .get(&ORDER_DATA)
-        .unwrap_or_else(|| Map::new(env));
-    all.set(order.order_id, order.clone());
-    env.storage().persistent().set(&ORDER_DATA, &all);
-    extend_order_ttl(env);
+    let key = order_key(order.order_id);
+    env.storage().persistent().set(&key, order);
+    extend_order_ttl(env, order.order_id);
+}
+
+fn save_listing(env: &Env, listing: &Listing) {
+    let key = listing_key(listing.listing_id);
+    env.storage().persistent().set(&key, listing);
+    extend_listing_ttl(env, listing.listing_id);
 }
 
 /// How much of `owner`'s `owned_amount_or_bps` position in `invoice_id` /
@@ -446,7 +470,7 @@ fn available_commitment_capacity(
 
     let invoice_map: Map<u64, Vec<u64>> = env
         .storage()
-        .instance()
+        .persistent()
         .get(&LISTING_IDS_INV)
         .unwrap_or_else(|| Map::new(env));
     let listing_ids = invoice_map.get(invoice_id).unwrap_or_else(|| Vec::new(env));
@@ -571,6 +595,8 @@ fn settle_fill(
     is_co_funding: bool,
     amount_or_bps: u64,
     price: i128,
+    fee_bps: u32,
+    treasury: Option<Address>,
 ) -> bool {
     non_reentrant_start(env);
     let settlement = PoolListingSettlement {
@@ -580,6 +606,8 @@ fn settle_fill(
         is_co_funding,
         amount_or_bps,
         price,
+        fee_bps,
+        treasury,
     };
     let args = Vec::from_array(
         env,
@@ -717,6 +745,19 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
             break;
         };
 
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0);
+        let treasury: Option<Address> = env.storage().instance().get(&DataKey::Treasury);
+        if fee_bps > 0 && treasury.is_none() {
+            break;
+        }
+        let fee = total_price
+            .checked_mul(fee_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .unwrap_or(-1);
+        if fee < 0 {
+            break;
+        }
+
         let settled = settle_fill(
             env,
             pool_id,
@@ -726,6 +767,8 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
             taker.kind == ListingKind::CoFunding,
             fill_qty,
             total_price,
+            fee_bps,
+            treasury.clone(),
         );
         if !settled {
             break;
@@ -753,6 +796,7 @@ fn match_order(env: &Env, pool_id: &Address, taker: &mut Order, now: u64) {
                 seller,
                 fill_qty,
                 total_price,
+                fee,
             ),
         );
     }
@@ -763,6 +807,45 @@ pub struct SecondaryMarket;
 
 #[contractimpl]
 impl SecondaryMarket {
+    pub fn propose_upgrade(env: Env, admin: Address, wasm_hash: soroban_sdk::BytesN<32>) {
+        admin.require_auth();
+        assert!(env.storage().instance().get::<DataKey, Address>(&DataKey::Admin).unwrap_or_else(|| panic!("not initialized")) == admin, "unauthorized");
+        env.storage().instance().set(&DataKey::ProposedWasmHash, &wasm_hash);
+        env.storage().instance().set(&DataKey::UpgradeScheduledAt, &env.ledger().timestamp());
+        env.events().publish((soroban_sdk::symbol_short!("upg_prop"),), (admin, env.ledger().timestamp()));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        assert!(env.storage().instance().get::<DataKey, Address>(&DataKey::Admin).unwrap_or_else(|| panic!("not initialized")) == admin, "unauthorized");
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((soroban_sdk::symbol_short!("upg_cncl"),), admin);
+    }
+
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        assert!(env.storage().instance().get::<DataKey, Address>(&DataKey::Admin).unwrap_or_else(|| panic!("not initialized")) == admin, "unauthorized");
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeScheduledAt)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        let now = env.ledger().timestamp();
+        if now < scheduled_at + 24 * 60 * 60 {
+            panic!("upgrade timelock not expired");
+        }
+        let wasm_hash: soroban_sdk::BytesN<32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedWasmHash)
+            .unwrap_or_else(|| panic!("no upgrade proposed"));
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.deployer().update_current_contract_wasm(wasm_hash);
+        env.events().publish((soroban_sdk::symbol_short!("upgraded"),), (admin, now));
+    }
+
     pub fn initialize(env: Env, admin: Address, pool_contract: Address) {
         if env.storage().instance().has(&DataKey::Initialized) {
             panic_with_error!(&env, MarketError::AlreadyInitialized);
@@ -804,6 +887,85 @@ impl SecondaryMarket {
         env.storage().instance().set(&DataKey::Paused, &false);
         bump_instance(&env);
         Ok(())
+    }
+
+    pub fn set_treasury(env: Env, admin: Address, treasury: Address) -> Result<(), MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("treasury")), (admin, treasury));
+        Ok(())
+    }
+
+    pub fn propose_trade_fee_bps(env: Env, admin: Address, fee_bps: u32) -> Result<(), MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        if fee_bps > MAX_TRADE_FEE_BPS {
+            return Err(MarketError::InvalidFeeBps);
+        }
+        env.storage().instance().set(&DataKey::ProposedTradeFeeBps, &fee_bps);
+        env.storage().instance().set(&DataKey::FeeBpsScheduledAt, &env.ledger().timestamp());
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("fee_prop")), (admin, fee_bps));
+        Ok(())
+    }
+
+    pub fn execute_trade_fee_bps(env: Env, admin: Address) -> Result<u32, MarketError> {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(MarketError::NotInitialized)?;
+        if admin != stored_admin {
+            return Err(MarketError::Unauthorized);
+        }
+        let proposed: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedTradeFeeBps)
+            .ok_or(MarketError::NoPendingFeeBps)?;
+        let scheduled_at: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::FeeBpsScheduledAt)
+            .ok_or(MarketError::NoPendingFeeBps)?;
+        let now = env.ledger().timestamp();
+        if now < scheduled_at.saturating_add(FEE_TIMELOCK_SECS) {
+            return Err(MarketError::FeeBpsTimelockNotExpired);
+        }
+        if proposed > MAX_TRADE_FEE_BPS {
+            return Err(MarketError::InvalidFeeBps);
+        }
+        env.storage().instance().set(&DataKey::TradeFeeBps, &proposed);
+        env.storage().instance().remove(&DataKey::ProposedTradeFeeBps);
+        env.storage().instance().remove(&DataKey::FeeBpsScheduledAt);
+        bump_instance(&env);
+        env.events().publish((EVT, symbol_short!("fee_set")), (admin, proposed));
+        Ok(proposed)
+    }
+
+    pub fn get_trade_fee_bps(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0)
+    }
+
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Treasury)
     }
 
     pub fn get_pool_contract(env: Env) -> Option<Address> {
@@ -901,7 +1063,7 @@ impl SecondaryMarket {
         // Enforce per-invoice listing cap to bound iteration gas.
         let mut inv_map: Map<u64, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_INV)
             .unwrap_or_else(|| Map::new(&env));
         let existing: Vec<u64> = inv_map.get(invoice_id).unwrap_or_else(|| Vec::new(&env));
@@ -930,24 +1092,17 @@ impl SecondaryMarket {
             status: ListingStatus::Open,
         };
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .unwrap_or_else(|| Map::new(&env));
-        all_listings.set(listing_id, listing);
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         let mut updated_inv = existing;
         updated_inv.push_back(listing_id);
         inv_map.set(invoice_id, updated_inv);
-        env.storage().instance().set(&LISTING_IDS_INV, &inv_map);
+        env.storage().persistent().set(&LISTING_IDS_INV, &inv_map);
 
         let mut sel_map: Map<Address, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_SELLER)
             .unwrap_or_else(|| Map::new(&env));
         let mut seller_vec: Vec<u64> = sel_map
@@ -955,7 +1110,7 @@ impl SecondaryMarket {
             .unwrap_or_else(|| Vec::new(&env));
         seller_vec.push_back(listing_id);
         sel_map.set(seller.clone(), seller_vec);
-        env.storage().instance().set(&LISTING_IDS_SELLER, &sel_map);
+        env.storage().persistent().set(&LISTING_IDS_SELLER, &sel_map);
 
         env.events().publish(
             (EVT, symbol_short!("lst_open")),
@@ -969,14 +1124,7 @@ impl SecondaryMarket {
         seller.require_auth();
         require_not_paused(&env);
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .ok_or(MarketError::ListingNotFound)?;
-        let mut listing: Listing = all_listings
-            .get(listing_id)
-            .ok_or(MarketError::ListingNotFound)?;
+        let mut listing = load_listing(&env, listing_id).ok_or(MarketError::ListingNotFound)?;
 
         if listing.seller != seller {
             return Err(MarketError::ListingNotSeller);
@@ -986,9 +1134,7 @@ impl SecondaryMarket {
         }
 
         listing.status = ListingStatus::Cancelled;
-        all_listings.set(listing_id, listing.clone());
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         env.events().publish(
@@ -1007,14 +1153,7 @@ impl SecondaryMarket {
 
         non_reentrant_start(&env);
 
-        let mut all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .ok_or(MarketError::ListingNotFound)?;
-        let mut listing: Listing = all_listings
-            .get(listing_id)
-            .ok_or(MarketError::ListingNotFound)?;
+        let mut listing = load_listing(&env, listing_id).ok_or(MarketError::ListingNotFound)?;
 
         if listing.status != ListingStatus::Open {
             return Err(MarketError::ListingNotOpen);
@@ -1029,6 +1168,18 @@ impl SecondaryMarket {
             .get(&DataKey::PoolContract)
             .ok_or(MarketError::NotInitialized)?;
 
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::TradeFeeBps).unwrap_or(0);
+        let treasury: Option<Address> = env.storage().instance().get(&DataKey::Treasury);
+        if fee_bps > 0 && treasury.is_none() {
+            non_reentrant_end(&env);
+            return Err(MarketError::TreasuryNotConfigured);
+        }
+        let fee = listing
+            .price
+            .checked_mul(fee_bps as i128)
+            .and_then(|v| v.checked_div(10_000))
+            .ok_or(MarketError::InvalidAmount)?;
+
         let settlement = PoolListingSettlement {
             buyer: buyer.clone(),
             seller: listing.seller.clone(),
@@ -1036,6 +1187,8 @@ impl SecondaryMarket {
             is_co_funding: listing.kind == ListingKind::CoFunding,
             amount_or_bps: listing.amount_or_bps,
             price: listing.price,
+            fee_bps,
+            treasury: treasury.clone(),
         };
         let args = Vec::from_array(
             &env,
@@ -1058,9 +1211,7 @@ impl SecondaryMarket {
         }
 
         listing.status = ListingStatus::Filled;
-        all_listings.set(listing_id, listing.clone());
-        env.storage().persistent().set(&LISTING_DATA, &all_listings);
-        extend_listing_ttl(&env);
+        save_listing(&env, &listing);
         bump_instance(&env);
 
         non_reentrant_end(&env);
@@ -1073,6 +1224,7 @@ impl SecondaryMarket {
                 listing.seller,
                 buyer,
                 listing.price,
+                fee,
             ),
         );
         Ok(())
@@ -1080,19 +1232,14 @@ impl SecondaryMarket {
 
     /// Read a single listing by ID. Returns `None` if not found.
     pub fn get_listing(env: Env, listing_id: u64) -> Option<Listing> {
-        let all_listings: Map<u64, Listing> = env
-            .storage()
-            .persistent()
-            .get(&LISTING_DATA)
-            .unwrap_or_else(|| Map::new(&env));
-        all_listings.get(listing_id)
+        load_listing(&env, listing_id)
     }
 
     /// List all listing IDs for a given invoice (open and closed).
     pub fn list_listings_for_invoice(env: Env, invoice_id: u64) -> Vec<u64> {
         let inv_listings: Map<u64, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_INV)
             .unwrap_or_else(|| Map::new(&env));
         inv_listings
@@ -1104,7 +1251,7 @@ impl SecondaryMarket {
     pub fn list_listings_for_investor(env: Env, seller: Address) -> Vec<u64> {
         let sel_listings: Map<Address, Vec<u64>> = env
             .storage()
-            .instance()
+            .persistent()
             .get(&LISTING_IDS_SELLER)
             .unwrap_or_else(|| Map::new(&env));
         sel_listings.get(seller).unwrap_or_else(|| Vec::new(&env))

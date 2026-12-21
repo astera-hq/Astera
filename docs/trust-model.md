@@ -23,6 +23,14 @@ This document records the pool's contract-to-contract trust boundaries visible i
 - Contract upgrade authority is a separate trust root: a valid upgrade can replace code while retaining the contract address and its downstream trust relationships. Review upgrade proposals, wasm hashes, timelocks, and authorization independently.
 - Operators, keepers, relayers, and frontends are not inherently trusted merely because they submit transactions. Contract authorization and state validation must remain authoritative on-chain.
 
+## Pause Policy and Emergency Controls
+
+The protocol implements a layered pause mechanism to manage incidents: pausing user-facing operations (deposits, withdrawals, funding) while keeping critical paths open (repayment, default marking, admin recovery).
+
+**See [Pause Policy](./pause-policy.md) for detailed pause semantics by contract, including which entrypoints are blocked and which are recovery-exempt.**
+
+Emergency pause is not a firewall against attacks — a paused contract can still credit false insurance payouts or accept malicious liquidation decisions if those functions do not check pause status. Pause is instead a circuit-breaker for user-operation cascades and a tool to give admins time to investigate and respond to anomalies (e.g., suspicious market settlement). Always pair pause with independent incident review.
+
 ## Threat scenarios and required controls
 
 1. **Trusted-address substitution:** compromise an admin/governance/access-control authority, replace a trusted contract address, then invoke the pool through the new contract. Mitigate with multi-party control, delayed changes, emitted configuration events, address allowlists where appropriate, and monitoring of every trust-anchor update.

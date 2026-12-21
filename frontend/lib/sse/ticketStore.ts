@@ -1,11 +1,30 @@
 import { SignJWT, jwtVerify } from 'jose';
 
-const TICKET_TTL_SECONDS = 300;
+const TICKET_TTL_SECONDS = 30;
+const consumedJtis = new Map<string, { expiresAt: number; timeout: NodeJS.Timeout }>();
 
 function getTicketSecret(): Uint8Array | null {
   const secret = process.env.SEP10_JWT_SECRET;
   if (!secret) return null;
   return new TextEncoder().encode(secret);
+}
+
+function cleanupJti(jti: string) {
+  const entry = consumedJtis.get(jti);
+  if (entry) {
+    clearTimeout(entry.timeout);
+    consumedJtis.delete(jti);
+  }
+}
+
+function markJtiAsConsumed(jti: string): boolean {
+  if (consumedJtis.has(jti)) return false;
+
+  const expiresAt = Date.now() + TICKET_TTL_SECONDS * 1000;
+  const timeout = setTimeout(() => cleanupJti(jti), TICKET_TTL_SECONDS * 1000);
+
+  consumedJtis.set(jti, { expiresAt, timeout });
+  return true;
 }
 
 export async function createTicket(account: string): Promise<{ ticket: string; expiresIn: number } | null> {
@@ -34,6 +53,14 @@ export async function consumeTicket(ticket: string): Promise<string | null> {
     const { payload } = await jwtVerify(ticket, secret, {
       audience: 'sse',
     });
+
+    const jti = payload.jti as string | undefined;
+    if (!jti) return null;
+
+    if (!markJtiAsConsumed(jti)) {
+      return null;
+    }
+
     return payload.sub || null;
   } catch {
     return null;

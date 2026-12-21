@@ -1096,6 +1096,13 @@ dependencies = [
 name = "integration-tests"
 version = "0.1.0"
 dependencies = [
+ "astera-types",
+ "compliance",
+ "governance",
+ "invoice",
+ "oracle_registry",
+ "pool",
+ "share",
  "soroban-sdk",
 ]
 

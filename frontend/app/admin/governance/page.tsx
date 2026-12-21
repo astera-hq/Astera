@@ -4,7 +4,8 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslations } from 'next-intl';
 import toast from 'react-hot-toast';
 import { useStore } from '@/lib/store';
-import { GovernanceClient, ProposalStatus, ProposalCategory, GovernanceAction } from '@astera/sdk';
+import { ProposalStatus, ProposalCategory, GovernanceAction } from '@astera/sdk';
+import { getGovernanceClient, sdkSigner } from '@/lib/sdk';
 import { truncateAddress, formatDate } from '@/lib/stellar';
 
 interface Proposal {
@@ -38,18 +39,8 @@ export default function AdminGovernancePage() {
   const loadProposals = useCallback(async () => {
     setLoading(true);
     try {
-      // TODO: Initialize GovernanceClient with actual config
-      // const governanceClient = new GovernanceClient({
-      //   contractId: process.env.NEXT_PUBLIC_GOVERNANCE_CONTRACT_ID!,
-      //   rpcUrl: process.env.NEXT_PUBLIC_STELLAR_RPC_URL!,
-      //   network: process.env.NEXT_PUBLIC_STELLAR_NETWORK!,
-      //   signer: wallet.signer,
-      // });
-      // const allProposals = await governanceClient.getAllProposals();
-      // setProposals(allProposals);
-      
-      // Mock data for now
-      setProposals([]);
+      const allProposals = await getGovernanceClient().getAllProposals();
+      setProposals(allProposals as unknown as Proposal[]);
     } catch (e) {
       toast.error(t('loadFailed'));
       console.error(e);
@@ -62,32 +53,6 @@ export default function AdminGovernancePage() {
     loadProposals();
   }, [loadProposals]);
 
-  async function handleVote(proposalId: bigint, voteFor: boolean) {
-    if (!wallet.address) {
-      toast.error(t('connectWallet'));
-      return;
-    }
-
-    setActionLoading(proposalId);
-    try {
-      // TODO: Implement voting
-      // const governanceClient = new GovernanceClient({ ... });
-      // await governanceClient.vote({
-      //   proposalId,
-      //   voteFor,
-      //   shares: BigInt(1000), // Get actual share balance
-      // }, wallet.address);
-      
-      toast.success(t('voteSuccess'));
-      await loadProposals();
-    } catch (e) {
-      toast.error(t('voteFailed'));
-      console.error(e);
-    } finally {
-      setActionLoading(null);
-    }
-  }
-
   async function handleExecute(proposalId: bigint) {
     if (!wallet.address) {
       toast.error(t('connectWallet'));
@@ -96,10 +61,8 @@ export default function AdminGovernancePage() {
 
     setActionLoading(proposalId);
     try {
-      // TODO: Implement execution
-      // const governanceClient = new GovernanceClient({ ... });
-      // await governanceClient.executeProposal({ proposalId }, wallet.address);
-      
+      const signer = await sdkSigner(wallet.address);
+      await getGovernanceClient().executeProposal({ proposalId }, wallet.address, signer);
       toast.success(t('executeSuccess'));
       await loadProposals();
     } catch (e) {
@@ -302,15 +265,15 @@ export default function AdminGovernancePage() {
                     {proposal.status === ProposalStatus.Active && (
                       <div className="flex gap-2">
                         <button
-                          onClick={() => handleVote(proposal.id, true)}
-                          disabled={actionLoading === proposal.id}
+                          disabled
+                          title={t('voteUnavailable')}
                           className="px-3 py-1 bg-green-600 hover:bg-green-700 text-white text-xs rounded transition-colors disabled:opacity-50"
                         >
                           {t('voteFor')}
                         </button>
                         <button
-                          onClick={() => handleVote(proposal.id, false)}
-                          disabled={actionLoading === proposal.id}
+                          disabled
+                          title={t('voteUnavailable')}
                           className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs rounded transition-colors disabled:opacity-50"
                         >
                           {t('voteAgainst')}

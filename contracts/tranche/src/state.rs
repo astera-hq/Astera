@@ -57,6 +57,8 @@ pub struct InvoiceTrancheExposure {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    ProposedWasmHash,
+    UpgradeScheduledAt,
     Admin,
     Pool(Address),
     Investor(Address, Address, TrancheClass),
@@ -64,4 +66,6 @@ pub enum DataKey {
     NonReentrantKey,
     InvoiceExposure(u64),
     Paused,
+    /// Pool contract allowed to fund invoices and receive repayments (#1934).
+    PoolCaller,
 }

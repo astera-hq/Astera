@@ -16,6 +16,7 @@ proptest = "1.4"
 compliance = { path = "../compliance" }
 referral = { path = "../referral" }
 access_control = { path = "../access_control" }
+tranche = { path = "../tranche" }
 
 [[test]]
 name = "fuzz_tests"
@@ -28,3 +29,7 @@ path = "tests/compliance_gate_tests.rs"
 [[test]]
 name = "access_control_tests"
 path = "tests/access_control_tests.rs"
+
+[[test]]
+name = "tranche_integration_test"
+path = "tests/tranche_integration_tests.rs"

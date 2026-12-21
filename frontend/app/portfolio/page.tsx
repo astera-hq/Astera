@@ -7,7 +7,6 @@ import { StatCardSkeleton, Skeleton } from '@/components/Skeleton';
 import { LiquidityForecastChart } from '@/components/analytics/LiquidityForecastChart';
 import { TrancheClass } from '@/../packages/sdk/src/generated/tranche';
 import {
-  getInvestorPosition,
   getPoolConfig,
   getAcceptedTokens,
   getPoolTokenTotals,
@@ -27,7 +26,6 @@ interface PortfolioSnapshot {
   available: bigint;
   deployed: bigint;
   earned: bigint;
-  depositCount: number;
 }
 
 interface TranchePositionData {
@@ -45,6 +43,7 @@ interface TokenRow {
   forecast: LiquidityForecastPoint[];
   rateBps: number;
   tranche: TranchePositionData | null;
+  inflowRate: bigint;
 }
 
 const INDEXER_URL = process.env.NEXT_PUBLIC_INDEXER_URL || 'http://localhost:3001';
@@ -192,6 +191,7 @@ export default function PortfolioPage() {
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [requestAmounts, setRequestAmounts] = useState<Record<string, string>>({});
+  const [adjustAmounts, setAdjustAmounts] = useState<Record<string, string>>({});
   const [queueActionLoading, setQueueActionLoading] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
@@ -199,21 +199,27 @@ export default function PortfolioPage() {
     setLoading(true);
     setError(null);
     try {
-      const [tokens] = await Promise.all([getAcceptedTokens(), getPoolConfig()]);
+      const [tokens, summary] = await Promise.all([
+        getAcceptedTokens(),
+        getPoolClient().getInvestorPositionSummary(wallet.address),
+        getPoolConfig(),
+      ]);
       const rowData: TokenRow[] = await Promise.all(
         tokens.map(async (token) => {
-          const [totals, rawPos, rateBps, waitEstimate, forecast, tranche] = await Promise.all([
+          const [totals, rateBps, waitEstimate, forecast, tranche, inflowRate] = await Promise.all([
             getPoolTokenTotals(token),
-            getInvestorPosition(wallet.address!, token),
             getExchangeRate(token).catch(() => 10_000),
             estimateWithdrawalWait(wallet.address!, token).catch(() => null),
             getLiquidityForecast(token, 30).catch(() => []),
             fetchTranchePositions(wallet.address!, token),
+            getPoolClient().getTrailingInflowRate(token).catch(() => BigInt(0)),
           ]);
-          const position: PortfolioSnapshot | null = rawPos
-            ? { totalDeposited: rawPos.deposited, available: rawPos.available, deployed: rawPos.deployed, earned: rawPos.earned, depositCount: rawPos.depositCount }
-            : null;
-          return { token, totals, position, waitEstimate, forecast, rateBps, tranche };
+          const pos = summary.find((d) => d.token === token);
+          const position: PortfolioSnapshot | null =
+            pos && pos.deposited > 0n
+              ? { totalDeposited: pos.deposited, available: pos.availableShares, deployed: pos.deployedShares, earned: pos.earned }
+              : null;
+          return { token, totals, position, waitEstimate, forecast, rateBps, tranche, inflowRate };
         }),
       );
       setRows(rowData);
@@ -274,6 +280,29 @@ export default function PortfolioPage() {
       await load();
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : t('toastFailedCancel'));
+    } finally {
+      setQueueActionLoading((p) => ({ ...p, [token]: false }));
+    }
+  }
+
+  async function handleAdjustWithdrawal(token: string) {
+    if (!wallet.address) return;
+    const raw = adjustAmounts[token];
+    if (!raw || parseFloat(raw) <= 0) return;
+    setQueueActionLoading((p) => ({ ...p, [token]: true }));
+    try {
+      const shares = toStroops(parseFloat(raw));
+      await getPoolClient().adjustWithdrawalRequest({
+        signer: await withSigner(),
+        investor: wallet.address,
+        token,
+        newShares: shares,
+      });
+      toast.success(t('toastAdjustSubmitted', { amount: formatUSDC(shares) }));
+      setAdjustAmounts((p) => ({ ...p, [token]: '' }));
+      await load();
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : t('toastFailedAdjust'));
     } finally {
       setQueueActionLoading((p) => ({ ...p, [token]: false }));
     }
@@ -466,7 +495,7 @@ export default function PortfolioPage() {
           {/* Per-token positions */}
           <div className="space-y-4">
             <h2 className="text-white font-semibold text-lg">{t('tokenPositions')}</h2>
-            {rows.map(({ token, position, totals, waitEstimate, forecast, rateBps, tranche }) => {
+            {rows.map(({ token, position, totals, waitEstimate, forecast, rateBps, tranche, inflowRate }) => {
               const isCollapsed = collapsed[token] ?? false;
               const usdcDeposited = position ? toUsdcEquiv(position.totalDeposited, rateBps) : 0n;
               const dueDate = waitEstimate?.nearestInvoiceDueDate
@@ -534,6 +563,11 @@ export default function PortfolioPage() {
                               <p className="text-brand-muted text-xs mt-1">
                                 {t('estimatedWait', { wait: formatWaitEstimate(waitEstimate.estimatedWaitSecs) })}
                               </p>
+                              {inflowRate > 0n && (
+                                <p className="text-brand-muted text-xs mt-1">
+                                  {t('inflowEta', { wait: formatWaitEstimate(Number(waitEstimate.capitalAhead / inflowRate)) })}
+                                </p>
+                              )}
                             </div>
                             <div className="text-left sm:text-right">
                               <p className="text-brand-muted text-xs">{t('nearestInvoiceDue')}</p>
@@ -546,6 +580,20 @@ export default function PortfolioPage() {
                             </button>
                             <button onClick={() => handleDrainQueue(token)} disabled={actionLoading} className="px-3 py-1.5 text-xs rounded-lg border border-brand-border text-brand-gold hover:bg-brand-border transition-colors disabled:opacity-50" title="Anyone can trigger a drain attempt against current liquidity">
                               {t('tryDrainNow')}
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 mt-3">
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder={t('adjustPlaceholder')}
+                              value={adjustAmounts[token] ?? ''}
+                              onChange={(e) => setAdjustAmounts((p) => ({ ...p, [token]: e.target.value }))}
+                              className="w-32 px-2 py-1.5 text-xs rounded-lg bg-brand-navy border border-brand-border text-brand-text"
+                            />
+                            <button onClick={() => handleAdjustWithdrawal(token)} disabled={actionLoading || !adjustAmounts[token]} className="px-3 py-1.5 text-xs rounded-lg bg-brand-gold text-black font-medium hover:opacity-90 transition-opacity disabled:opacity-50">
+                              {t('adjustWithdrawal')}
                             </button>
                           </div>
                         </div>

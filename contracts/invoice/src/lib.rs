@@ -71,6 +71,7 @@ const SECS_PER_DAY: u64 = 86400;
 // rate limiter. One hour longer than the window so entries near the boundary
 // are never evicted before the next submission can filter them out.
 const SLIDING_WINDOW_TTL_LEDGERS: u32 = LEDGERS_PER_DAY + LEDGERS_PER_DAY / 24;
+const INVOICE_INDEX_PAGE_SIZE: u32 = 50;
 const DEFAULT_GRACE_PERIOD_DAYS: u32 = 7;
 // Both the global setter (set_grace_period) and the per-invoice setter
 // (set_invoice_grace_period) share the same 90-day maximum. 90 days is the
@@ -398,6 +399,11 @@ pub enum DataKey {
     Private(u64),
     // #895: index of invoice IDs by debtor name
     DebtorInvoices(String),
+    // Paged invoice indexes (replaces unbounded Vec growth)
+    SmeInvoicesPage(Address, u32),
+    SmeInvoiceCount(Address),
+    DebtorInvoicesPage(String, u32),
+    DebtorInvoiceCount(String),
 }
 
 const EVT: Symbol = symbol_short!("invoice");
@@ -681,17 +687,26 @@ fn get_max_outstanding_per_sme(env: &Env) -> i128 {
         .unwrap_or(i128::MAX)
 }
 
+fn extend_sme_outstanding_ttl(env: &Env, sme: &Address) {
+    let key = DataKey::SmeOutstanding(sme.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ACTIVE_INVOICE_TTL, ACTIVE_INVOICE_TTL);
+    }
+}
+
 fn get_sme_outstanding(env: &Env, sme: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::SmeOutstanding(sme.clone()))
-        .unwrap_or(0)
+    let key = DataKey::SmeOutstanding(sme.clone());
+    let value = env.storage().persistent().get(&key).unwrap_or(0);
+    extend_sme_outstanding_ttl(env, sme);
+    value
 }
 
 fn set_sme_outstanding(env: &Env, sme: &Address, value: i128) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::SmeOutstanding(sme.clone()), &value);
+    let key = DataKey::SmeOutstanding(sme.clone());
+    env.storage().persistent().set(&key, &value);
+    extend_sme_outstanding_ttl(env, sme);
 }
 
 fn decrease_sme_outstanding(env: &Env, sme: &Address, amount: i128) {
@@ -699,99 +714,233 @@ fn decrease_sme_outstanding(env: &Env, sme: &Address, amount: i128) {
     set_sme_outstanding(env, sme, current.saturating_sub(amount));
 }
 
+fn extend_debtor_record_ttl(env: &Env, debtor: &String) {
+    let key = DataKey::DebtorRecord(debtor.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ACTIVE_INVOICE_TTL, ACTIVE_INVOICE_TTL);
+    }
+}
+
 fn decrease_debtor_exposure(env: &Env, debtor: &String, amount: i128) {
+    let key = DataKey::DebtorRecord(debtor.clone());
     let maybe_record: Option<DebtorRecord> = env
         .storage()
         .persistent()
-        .get(&DataKey::DebtorRecord(debtor.clone()));
+        .get(&key);
     if let Some(mut record) = maybe_record {
         record.current_exposure = record.current_exposure.saturating_sub(amount);
+        env.storage().persistent().set(&key, &record);
+        extend_debtor_record_ttl(env, debtor);
+    } else {
+        extend_debtor_record_ttl(env, debtor);
+    }
+}
+
+fn extend_index_ttl(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
         env.storage()
             .persistent()
-            .set(&DataKey::DebtorRecord(debtor.clone()), &record);
+            .extend_ttl(key, LEDGERS_PER_DAY * 365, LEDGERS_PER_DAY * 365);
     }
 }
 
 /// Add an invoice ID to the owner's invoice index (#651).
 fn add_invoice_to_owner(env: &Env, owner: &Address, invoice_id: u64) {
-    let key = DataKey::SmeInvoices(owner.clone());
+    let count_key = DataKey::SmeInvoiceCount(owner.clone());
+    let mut count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    let page = count / INVOICE_INDEX_PAGE_SIZE;
+    let page_key = DataKey::SmeInvoicesPage(owner.clone(), page);
     let mut ids: Vec<u64> = env
         .storage()
         .persistent()
-        .get(&key)
+        .get(&page_key)
         .unwrap_or_else(|| Vec::new(env));
     ids.push_back(invoice_id);
-    env.storage().persistent().set(&key, &ids);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, LEDGERS_PER_DAY * 365, LEDGERS_PER_DAY * 365);
+    env.storage().persistent().set(&page_key, &ids);
+    extend_index_ttl(env, &page_key);
+    count = count.saturating_add(1);
+    env.storage().persistent().set(&count_key, &count);
+    extend_index_ttl(env, &count_key);
 }
 
 /// Remove an invoice ID from the owner's invoice index (#651).
 fn remove_invoice_from_owner(env: &Env, owner: &Address, invoice_id: u64) {
-    let key = DataKey::SmeInvoices(owner.clone());
-    let ids: Vec<u64> = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| Vec::new(env));
-    let mut new_ids: Vec<u64> = Vec::new(env);
-    for i in 0..ids.len() {
-        let id = ids.get(i).unwrap_or_else(|| panic_with_error!(&env, InvoiceError::InvoiceNotFound));
-        if id != invoice_id {
-            new_ids.push_back(id);
+    let count_key = DataKey::SmeInvoiceCount(owner.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    if count == 0 {
+        return;
+    }
+    let page_count = (count + INVOICE_INDEX_PAGE_SIZE - 1) / INVOICE_INDEX_PAGE_SIZE;
+    let mut found_page: Option<u32> = None;
+    let mut found_idx: Option<u32> = None;
+    for p in 0..page_count {
+        let key = DataKey::SmeInvoicesPage(owner.clone(), p);
+        let ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env));
+        for i in 0..ids.len() {
+            if ids.get(i) == Some(invoice_id) {
+                found_page = Some(p);
+                found_idx = Some(i);
+                break;
+            }
+        }
+        if found_page.is_some() {
+            break;
         }
     }
-    if new_ids.is_empty() {
-        env.storage().persistent().remove(&key);
+    let (fp, fi) = match (found_page, found_idx) {
+        (Some(p), Some(i)) => (p, i),
+        _ => return,
+    };
+    let last_page = page_count - 1;
+    let last_key = DataKey::SmeInvoicesPage(owner.clone(), last_page);
+    let last_ids: Vec<u64> = env.storage().persistent().get(&last_key).unwrap_or_else(|| Vec::new(env));
+    let last_val = match last_ids.get(last_ids.len().saturating_sub(1)) {
+        Some(v) => v,
+        None => return,
+    };
+
+    if fp == last_page {
+        let mut new_page: Vec<u64> = Vec::new(env);
+        for i in 0..last_ids.len() {
+            if i == fi { continue; }
+            if let Some(v) = last_ids.get(i) { new_page.push_back(v); }
+        }
+        if new_page.is_empty() {
+            env.storage().persistent().remove(&last_key);
+        } else {
+            env.storage().persistent().set(&last_key, &new_page);
+            extend_index_ttl(env, &last_key);
+        }
     } else {
-        env.storage().persistent().set(&key, &new_ids);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, LEDGERS_PER_DAY * 365, LEDGERS_PER_DAY * 365);
+        let fp_key = DataKey::SmeInvoicesPage(owner.clone(), fp);
+        let fp_ids: Vec<u64> = env.storage().persistent().get(&fp_key).unwrap_or_else(|| Vec::new(env));
+        let mut new_fp: Vec<u64> = Vec::new(env);
+        for i in 0..fp_ids.len() {
+            if i == fi {
+                new_fp.push_back(last_val);
+            } else if let Some(v) = fp_ids.get(i) {
+                new_fp.push_back(v);
+            }
+        }
+        env.storage().persistent().set(&fp_key, &new_fp);
+        extend_index_ttl(env, &fp_key);
+
+        let mut new_last: Vec<u64> = Vec::new(env);
+        for i in 0..last_ids.len().saturating_sub(1) {
+            if let Some(v) = last_ids.get(i) { new_last.push_back(v); }
+        }
+        if new_last.is_empty() {
+            env.storage().persistent().remove(&last_key);
+        } else {
+            env.storage().persistent().set(&last_key, &new_last);
+            extend_index_ttl(env, &last_key);
+        }
+    }
+
+    let new_count = count.saturating_sub(1);
+    if new_count == 0 {
+        env.storage().persistent().remove(&count_key);
+    } else {
+        env.storage().persistent().set(&count_key, &new_count);
+        extend_index_ttl(env, &count_key);
     }
 }
 
 /// Add an invoice ID to the debtor's invoice index (#895).
 fn add_invoice_to_debtor(env: &Env, debtor: &String, invoice_id: u64) {
-    let key = DataKey::DebtorInvoices(debtor.clone());
-    let mut ids: Vec<u64> = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| Vec::new(env));
-    if !ids.contains(invoice_id) {
-        ids.push_back(invoice_id);
-        env.storage().persistent().set(&key, &ids);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, LEDGERS_PER_DAY * 365, LEDGERS_PER_DAY * 365);
+    let count_key = DataKey::DebtorInvoiceCount(debtor.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    // avoid duplicates (preserve previous behavior)
+    let page_count = (count + INVOICE_INDEX_PAGE_SIZE - 1) / INVOICE_INDEX_PAGE_SIZE;
+    for p in 0..page_count {
+        let key = DataKey::DebtorInvoicesPage(debtor.clone(), p);
+        let ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env));
+        if ids.contains(invoice_id) {
+            extend_index_ttl(env, &key);
+            extend_index_ttl(env, &count_key);
+            return;
+        }
     }
+    let page = count / INVOICE_INDEX_PAGE_SIZE;
+    let page_key = DataKey::DebtorInvoicesPage(debtor.clone(), page);
+    let mut ids: Vec<u64> = env.storage().persistent().get(&page_key).unwrap_or_else(|| Vec::new(env));
+    ids.push_back(invoice_id);
+    env.storage().persistent().set(&page_key, &ids);
+    extend_index_ttl(env, &page_key);
+    let new_count = count.saturating_add(1);
+    env.storage().persistent().set(&count_key, &new_count);
+    extend_index_ttl(env, &count_key);
 }
 
 /// Remove an invoice ID from the debtor's invoice index (#895).
 fn remove_invoice_from_debtor(env: &Env, debtor: &String, invoice_id: u64) {
-    let key = DataKey::DebtorInvoices(debtor.clone());
-    let ids: Vec<u64> = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| Vec::new(env));
-    let mut new_ids: Vec<u64> = Vec::new(env);
-    for i in 0..ids.len() {
-        let id = ids.get(i).unwrap_or_else(|| panic_with_error!(&env, InvoiceError::InvoiceNotFound));
-        if id != invoice_id {
-            new_ids.push_back(id);
+    let count_key = DataKey::DebtorInvoiceCount(debtor.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    if count == 0 { return; }
+    let page_count = (count + INVOICE_INDEX_PAGE_SIZE - 1) / INVOICE_INDEX_PAGE_SIZE;
+    let mut found_page: Option<u32> = None;
+    let mut found_idx: Option<u32> = None;
+    for p in 0..page_count {
+        let key = DataKey::DebtorInvoicesPage(debtor.clone(), p);
+        let ids: Vec<u64> = env.storage().persistent().get(&key).unwrap_or_else(|| Vec::new(env));
+        for i in 0..ids.len() {
+            if ids.get(i) == Some(invoice_id) {
+                found_page = Some(p);
+                found_idx = Some(i);
+                break;
+            }
+        }
+        if found_page.is_some() { break; }
+    }
+    let (fp, fi) = match (found_page, found_idx) {
+        (Some(p), Some(i)) => (p, i),
+        _ => return,
+    };
+    let last_page = page_count - 1;
+    let last_key = DataKey::DebtorInvoicesPage(debtor.clone(), last_page);
+    let last_ids: Vec<u64> = env.storage().persistent().get(&last_key).unwrap_or_else(|| Vec::new(env));
+    let last_val = match last_ids.get(last_ids.len().saturating_sub(1)) { Some(v) => v, None => return };
+
+    if fp == last_page {
+        let mut new_page: Vec<u64> = Vec::new(env);
+        for i in 0..last_ids.len() {
+            if i == fi { continue; }
+            if let Some(v) = last_ids.get(i) { new_page.push_back(v); }
+        }
+        if new_page.is_empty() {
+            env.storage().persistent().remove(&last_key);
+        } else {
+            env.storage().persistent().set(&last_key, &new_page);
+            extend_index_ttl(env, &last_key);
+        }
+    } else {
+        let fp_key = DataKey::DebtorInvoicesPage(debtor.clone(), fp);
+        let fp_ids: Vec<u64> = env.storage().persistent().get(&fp_key).unwrap_or_else(|| Vec::new(env));
+        let mut new_fp: Vec<u64> = Vec::new(env);
+        for i in 0..fp_ids.len() {
+            if i == fi { new_fp.push_back(last_val); }
+            else if let Some(v) = fp_ids.get(i) { new_fp.push_back(v); }
+        }
+        env.storage().persistent().set(&fp_key, &new_fp);
+        extend_index_ttl(env, &fp_key);
+
+        let mut new_last: Vec<u64> = Vec::new(env);
+        for i in 0..last_ids.len().saturating_sub(1) {
+            if let Some(v) = last_ids.get(i) { new_last.push_back(v); }
+        }
+        if new_last.is_empty() {
+            env.storage().persistent().remove(&last_key);
+        } else {
+            env.storage().persistent().set(&last_key, &new_last);
+            extend_index_ttl(env, &last_key);
         }
     }
-    if new_ids.is_empty() {
-        env.storage().persistent().remove(&key);
-    } else {
-        env.storage().persistent().set(&key, &new_ids);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, LEDGERS_PER_DAY * 365, LEDGERS_PER_DAY * 365);
-    }
+
+    let new_count = count.saturating_sub(1);
+    if new_count == 0 { env.storage().persistent().remove(&count_key); }
+    else { env.storage().persistent().set(&count_key, &new_count); extend_index_ttl(env, &count_key); }
 }
 
 fn write_u64_decimal(buf: &mut [u8], mut n: u64) -> usize {
@@ -1048,6 +1197,7 @@ impl InvoiceContract {
         env.storage()
             .persistent()
             .set(&DataKey::DebtorRecord(debtor_id.clone()), &record);
+        extend_debtor_record_ttl(&env, &debtor_id);
         let mut ids: Vec<String> = env
             .storage()
             .instance()
@@ -1078,15 +1228,19 @@ impl InvoiceContract {
         record.is_active = false;
         env.storage()
             .persistent()
-            .set(&DataKey::DebtorRecord(debtor_id), &record);
+            .set(&DataKey::DebtorRecord(debtor_id.clone()), &record);
+        extend_debtor_record_ttl(&env, &debtor_id);
     }
 
     pub fn get_debtor(env: Env, debtor_id: String) -> DebtorRecord {
         let debtor_id = normalize_debtor_key(&env, &debtor_id);
-        env.storage()
+        let record: DebtorRecord = env
+            .storage()
             .persistent()
-            .get(&DataKey::DebtorRecord(debtor_id))
-            .unwrap_or_else(|| panic_with_error!(&env, InvoiceError::InvoiceNotFound))
+            .get(&DataKey::DebtorRecord(debtor_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, InvoiceError::InvoiceNotFound));
+        extend_debtor_record_ttl(&env, &debtor_id);
+        record
     }
 
     pub fn list_debtors(env: Env) -> Vec<String> {
@@ -1522,6 +1676,7 @@ impl InvoiceContract {
         env.storage()
             .persistent()
             .set(&DataKey::DebtorRecord(debtor_id.clone()), &record);
+        extend_debtor_record_ttl(&env, &debtor_id);
         let mut ids: Vec<String> = env
             .storage()
             .instance()
@@ -1546,7 +1701,8 @@ impl InvoiceContract {
         record.is_active = false;
         env.storage()
             .persistent()
-            .set(&DataKey::DebtorRecord(debtor_id), &record);
+            .set(&DataKey::DebtorRecord(debtor_id.clone()), &record);
+        extend_debtor_record_ttl(&env, &debtor_id);
         bump_instance(&env);
     }
 
@@ -2106,6 +2262,7 @@ impl InvoiceContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::DebtorRecord(debtor.clone()), &record);
+            extend_debtor_record_ttl(&env, &debtor);
         }
 
         let daily_limit: u32 = env
@@ -3593,6 +3750,13 @@ impl InvoiceContract {
         )
     }
 
+    /// Returns the authoritative verification hash for an invoice so the oracle
+    /// registry can open rounds without trusting caller-supplied hashes.
+    pub fn get_invoice_verification_hash(env: Env, id: u64) -> String {
+        let invoice = load_invoice(&env, id);
+        invoice.verification_hash
+    }
+
     pub fn get_funded_amount(env: Env, id: u64) -> i128 {
         let invoice = load_invoice(&env, id);
         invoice.funded_amount
@@ -3641,9 +3805,22 @@ impl InvoiceContract {
     /// Returns all invoice IDs owned by the given address (#651).
     pub fn get_invoices_by_owner(env: Env, owner: Address) -> Vec<u64> {
         bump_instance(&env);
+        let count: u32 = env.storage().persistent().get(&DataKey::SmeInvoiceCount(owner.clone())).unwrap_or(0);
+        let page_count = (count + INVOICE_INDEX_PAGE_SIZE - 1) / INVOICE_INDEX_PAGE_SIZE;
+        let mut out: Vec<u64> = Vec::new(&env);
+        for p in 0..page_count {
+            let ids: Vec<u64> = env.storage().persistent().get(&DataKey::SmeInvoicesPage(owner.clone(), p)).unwrap_or_else(|| Vec::new(&env));
+            for i in 0..ids.len() { if let Some(id) = ids.get(i) { out.push_back(id); } }
+        }
+        out
+    }
+
+    /// Returns a page of invoice IDs owned by the given address.
+    pub fn get_invoices_by_owner_page(env: Env, owner: Address, page: u32) -> Vec<u64> {
+        bump_instance(&env);
         env.storage()
             .persistent()
-            .get(&DataKey::SmeInvoices(owner))
+            .get(&DataKey::SmeInvoicesPage(owner, page))
             .unwrap_or_else(|| Vec::new(&env))
     }
 
@@ -3651,9 +3828,23 @@ impl InvoiceContract {
     pub fn get_invoices_by_debtor(env: Env, debtor: String) -> Vec<u64> {
         let debtor = normalize_debtor_key(&env, &debtor);
         bump_instance(&env);
+        let count: u32 = env.storage().persistent().get(&DataKey::DebtorInvoiceCount(debtor.clone())).unwrap_or(0);
+        let page_count = (count + INVOICE_INDEX_PAGE_SIZE - 1) / INVOICE_INDEX_PAGE_SIZE;
+        let mut out: Vec<u64> = Vec::new(&env);
+        for p in 0..page_count {
+            let ids: Vec<u64> = env.storage().persistent().get(&DataKey::DebtorInvoicesPage(debtor.clone(), p)).unwrap_or_else(|| Vec::new(&env));
+            for i in 0..ids.len() { if let Some(id) = ids.get(i) { out.push_back(id); } }
+        }
+        out
+    }
+
+    /// Returns a page of invoice IDs for a debtor.
+    pub fn get_invoices_by_debtor_page(env: Env, debtor: String, page: u32) -> Vec<u64> {
+        let debtor = normalize_debtor_key(&env, &debtor);
+        bump_instance(&env);
         env.storage()
             .persistent()
-            .get(&DataKey::DebtorInvoices(debtor))
+            .get(&DataKey::DebtorInvoicesPage(debtor, page))
             .unwrap_or_else(|| Vec::new(&env))
     }
 
