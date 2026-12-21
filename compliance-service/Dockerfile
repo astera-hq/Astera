@@ -2,16 +2,16 @@ FROM node:20-alpine AS runtime
 
 WORKDIR /workspace
 
-COPY packages/sdk /workspace/packages/sdk
+COPY packages/sdk/package*.json /workspace/packages/sdk/
 WORKDIR /workspace/packages/sdk
-RUN npm install && npm run build
+RUN npm ci && npm run build
 
-COPY compliance-service/package.json /workspace/compliance-service/package.json
+COPY compliance-service/package*.json /workspace/compliance-service/
 COPY compliance-service/tsconfig.json /workspace/compliance-service/tsconfig.json
 COPY compliance-service/src /workspace/compliance-service/src
 
 WORKDIR /workspace/compliance-service
-RUN npm install && npm run build
+RUN npm ci && npm run build
 
 RUN chown -R node:node /workspace
 
