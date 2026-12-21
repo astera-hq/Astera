@@ -419,3 +419,52 @@ fn test_adjust_withdrawal_request_keeps_queue_position() {
         PoolError::WithdrawalExceedsLimit.into()
     );
 }
+
+#[test]
+fn test_withdrawal_paths_with_non_usdc_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, usdc_id, _share_token) = setup(&env);
+    let investor = Address::generate(&env);
+    let sme = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let non_usdc_token = soroban_sdk::token::StellarAssetClient::new(
+        &env,
+        &env.register_stellar_asset_contract_v2(token_admin.clone())
+            .address(),
+    );
+    let token_address = non_usdc_token.address();
+
+    client.add_token(&admin, &token_address, &Address::generate(&env));
+
+    for rate in [5_000, 20_000].iter() {
+        client.set_exchange_rate(&admin, &token_address, rate);
+
+        mint(&env, &token_address.clone(), &investor, 10_000);
+        mint(&env, &token_address.clone(), &sme, 20_000);
+
+        client.deposit(&investor, &token_address.clone(), &10_000, &None);
+        client.fund_invoice(
+            &admin,
+            &1u64,
+            &10_000,
+            &sme,
+            &(env.ledger().timestamp() + 86_400),
+            &token_address.clone(),
+        );
+
+        let request_id = client.request_withdrawal(&investor, &token_address.clone(), &10_000);
+        assert!(request_id > 0);
+
+        client.repay_invoice(&1u64, &sme, &10_000);
+
+        let raw_token_balance = non_usdc_token.balance(&investor);
+        assert!(raw_token_balance > 0, "Investor should receive raw tokens at rate {}", rate);
+
+        let settlement = client.get_withdrawal_queue(&token_address.clone());
+        assert_eq!(settlement.len(), 0, "Queue should be empty after settlement");
+
+        env.ledger().with_mut(|l| l.timestamp = 100_000);
+    }
+}

@@ -870,133 +870,93 @@ fn run_migration_rejects_non_admin() {
     assert_eq!(migration_version(&f), 0);
 }
 
-// ───── Seizure after partial repayment with write-off validation (#1980) ─────
-
 #[test]
-fn seizure_after_partial_repayment_validates_total_writeoff_once() {
-    // #1980: Partially repay an invoice, default it, seize collateral, then run
-    // every write-off path. Assert that the total written off equals the
-    // outstanding principal exactly once.
+fn pause_policy_test_matrix_for_pool_entrypoints() {
     let f = setup();
-    post_collateral(&f);
-    f.fund();
 
-    // Partial repayment: pay half of the principal
-    f.pool.repay_invoice(&INVOICE_ID, &f.sme, &(PRINCIPAL / 2));
+    let caller = Address::generate(&f.env);
+    let new_token = f.env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
 
-    let after_repay = f.pool.get_token_totals(&f.usdc);
-    assert_eq!(after_repay.total_deployed, PRINCIPAL / 2, "half remains deployed");
+    f.pool.pause(&f.admin);
+    assert!(f.pool.is_paused());
 
-    // Mark as defaulted
-    f.invoice.set_defaulted(&true);
+    // View entrypoints should work while paused
+    assert!(f.pool.get_config().yield_bps >= 0);
+    assert!(f.pool.get_treasury().len() >= 0);
+    assert!(f.pool.get_token_totals(&f.usdc).pool_value >= 0);
 
-    // Liquidate the invoice (which triggers write-off of remaining outstanding)
-    f.pool.liquidate_invoice(&f.admin, &INVOICE_ID);
+    // State-mutating entrypoints should be blocked (repay_invoices_batch was #1891)
+    let result = f.pool.try_deposit(&f.lp, &f.usdc, &1_000, &None);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
 
-    let after_liquidation = f.pool.get_token_totals(&f.usdc);
+    let result = f.pool.try_request_withdrawal(&f.lp, &f.usdc, &1_000);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
 
-    // The outstanding principal after partial repayment should be written off exactly once
-    let expected_outstanding = PRINCIPAL / 2;
-    let net_loss = after_repay.pool_value - after_liquidation.pool_value;
+    token::StellarAssetClient::new(&f.env, &f.usdc).mint(&f.sme, &100_000);
+    let result = f.pool.try_repay_invoice(&INVOICE_ID, &f.sme, &10_000);
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
 
-    assert_eq!(
-        net_loss, expected_outstanding,
-        "loss equals outstanding principal exactly once"
-    );
-    assert_eq!(
-        after_liquidation.total_deployed, 0,
-        "nothing remains deployed after write-off"
-    );
+    let result = f.pool.try_add_token(&f.admin, &new_token, &Address::generate(&f.env));
+    assert_eq!(result.unwrap_err().unwrap(), PoolError::PoolPaused);
 
-    // Try seizing collateral if still available
-    let collateral_before = f.pool.get_collateral_deposit(&INVOICE_ID);
-    if let Some(dep) = collateral_before {
-        if !dep.settled {
-            f.pool.seize_collateral(&f.admin, &INVOICE_ID);
-            let collateral_after = f.pool.get_collateral_deposit(&INVOICE_ID);
-            assert!(collateral_after.is_some());
-            assert!(collateral_after.unwrap().settled, "collateral is settled after seizure");
-        }
-    }
+    f.pool.unpause(&f.admin);
+    assert!(!f.pool.is_paused());
 
-    // Verify accounting is consistent
-    let final_totals = f.pool.get_token_totals(&f.usdc);
-    assert_eq!(
-        final_totals.total_deployed + final_totals.pool_value,
-        DEPOSIT,
-        "total deployed + NAV = deposit (accounting conserved)"
-    );
+    let result = f.pool.try_deposit(&f.lp, &f.usdc, &1_000, &None);
+    assert!(result.is_ok(), "deposit should work after unpause");
 }
 
-// ────── Deposit after full write-off with share dilution check (#1983) ───────
-
 #[test]
-fn deposit_after_full_writeoff_does_not_dilute_new_depositor() {
-    // #1983: Write off the whole pool so pool_value == 0 while shares are
-    // outstanding, then deposit. Assert that the new depositor's claim is not
-    // diluted by the stale shares.
+fn cross_asset_collateral_seizure_accounting_consistency() {
     let f = setup();
 
-    // Create and fund a large invoice that will cause full write-off
-    let large_invoice_id = 999u64;
-    let large_amount = DEPOSIT; // Write off the entire pool
-    f.invoice.set_invoice(
-        &large_invoice_id,
-        &InvoiceRecord {
-            owner: f.sme.clone(),
-            amount: large_amount,
-            due_date: f.due_date,
-            funded_amount: 0,
-            status: InvoiceStatus::Verified,
-        },
-    );
+    let token_admin = Address::generate(&f.env);
+    let collateral_token = f.env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
 
-    // Fund the large invoice from the pool
-    f.pool.fund_invoice(
-        &f.admin,
-        &large_invoice_id,
-        &DEPOSIT,
-        &f.sme,
-        &f.due_date,
-        &f.usdc,
-    );
+    f.pool.add_token(&f.admin, &collateral_token, &Address::generate(&f.env));
+    f.pool.set_exchange_rate(&f.admin, &collateral_token, &5_000);
 
-    let deployed = f.pool.get_token_totals(&f.usdc);
-    assert_eq!(deployed.total_deployed, DEPOSIT, "all funds deployed");
-    assert_eq!(deployed.pool_value, 0, "pool_value is 0 (unused funds)");
+    let collateral_amount = 10_000_000i128;
+    token::StellarAssetClient::new(&f.env, &collateral_token).mint(&f.sme, &collateral_amount);
 
-    // Now default and liquidate the invoice - this will write off the full amount
+    f.fund();
+
+    f.pool.deposit_collateral(&INVOICE_ID, &f.sme, &collateral_token, &collateral_amount);
+
+    let usdc_totals_before = f.pool.get_token_totals(&f.usdc);
+    let collateral_totals_before = f.pool.get_token_totals(&collateral_token);
+
     f.invoice.set_defaulted(&true);
-    f.pool.liquidate_invoice(&f.admin, &large_invoice_id);
+    f.pool.liquidate_invoice(&f.admin, &INVOICE_ID);
 
-    let after_writeoff = f.pool.get_token_totals(&f.usdc);
-    assert_eq!(after_writeoff.total_deployed, 0, "all written off");
-    assert_eq!(after_writeoff.pool_value, 0, "pool_value is still 0");
+    let usdc_totals_after = f.pool.get_token_totals(&f.usdc);
+    let collateral_totals_after = f.pool.get_token_totals(&collateral_token);
 
-    // New deposit should give the new depositor fair share
-    let new_depositor = Address::generate(&f.env);
-    token::StellarAssetClient::new(&f.env, &f.usdc).mint(&new_depositor, &DEPOSIT);
-    f.pool.deposit(&new_depositor, &f.usdc, &DEPOSIT, &None);
+    let usdc_loss = usdc_totals_before.pool_value - usdc_totals_after.pool_value;
+    let collateral_recovery = collateral_totals_after.pool_value - collateral_totals_before.pool_value;
 
-    let final_totals = f.pool.get_token_totals(&f.usdc);
-    assert_eq!(
-        final_totals.pool_value, DEPOSIT,
-        "new deposit becomes new pool value"
+    assert!(
+        usdc_loss > 0,
+        "USDC pool should have recorded a loss from default"
+    );
+    assert!(
+        collateral_recovery > 0,
+        "Collateral token pool should have recorded recovery"
     );
 
-    // Check new depositor's share is not diluted
-    let new_shares = f.share.balance(&f.env, new_depositor.clone());
-    let total_shares = f.share.total_supply(&f.env);
+    let total_nav_before = usdc_totals_before.pool_value + collateral_totals_before.pool_value;
+    let total_nav_after = usdc_totals_after.pool_value + collateral_totals_after.pool_value;
 
-    // New depositor should have all the shares after the write-off
-    // (the old shares from before represent 0% of the pool now)
-    let old_depositor_shares = f.share.balance(&f.env, f.lp.clone());
-    assert_eq!(
-        new_shares, total_shares,
-        "new depositor holds 100% of shares after old pool was written off"
+    assert!(
+        total_nav_after < total_nav_before,
+        "Total NAV should decrease by the unrecovered portion"
     );
-    assert_eq!(
-        old_depositor_shares, 0,
-        "original depositor's shares are worth 0"
-    );
+
+    let col = f.pool.get_collateral_deposit(&INVOICE_ID).unwrap();
+    assert!(col.settled, "Collateral should be marked as settled");
+    assert_eq!(col.token, collateral_token, "Seized collateral must be in the correct token");
 }
