@@ -1010,12 +1010,12 @@ impl CreditScoreContract {
         let max_history = max_payment_history(env);
         let history_len: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistory(sme.clone()))
             .unwrap_or(0);
         let start_idx: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistoryStart(sme.clone()))
             .unwrap_or(0);
 
@@ -1026,8 +1026,9 @@ impl CreditScoreContract {
             );
             extend_credit_ttl(env, &DataKey::PaymentRecordIdx(sme.clone(), history_len));
             env.storage()
-                .instance()
+                .persistent()
                 .set(&DataKey::PaymentHistory(sme.clone()), &(history_len + 1));
+            extend_credit_ttl(env, &DataKey::PaymentHistory(sme.clone()));
         } else {
             env.storage()
                 .persistent()
@@ -1035,8 +1036,9 @@ impl CreditScoreContract {
             extend_credit_ttl(env, &DataKey::PaymentRecordIdx(sme.clone(), start_idx));
             let new_start = (start_idx + 1) % max_history;
             env.storage()
-                .instance()
+                .persistent()
                 .set(&DataKey::PaymentHistoryStart(sme.clone()), &new_start);
+            extend_credit_ttl(env, &DataKey::PaymentHistoryStart(sme.clone()));
         }
         env.storage().persistent().set(
             &DataKey::PaymentRecordScoreVersion(invoice_id),
@@ -1402,12 +1404,12 @@ impl CreditScoreContract {
     pub fn get_payment_history(env: Env, sme: Address) -> Vec<PaymentRecord> {
         let history_len: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistory(sme.clone()))
             .unwrap_or(0);
         let start_idx: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistoryStart(sme.clone()))
             .unwrap_or(0);
         let max_history = max_payment_history(&env);
@@ -1445,7 +1447,7 @@ impl CreditScoreContract {
     pub fn get_payment_record(env: Env, sme: Address, index: u32) -> Option<PaymentRecord> {
         let history_len: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistory(sme.clone()))
             .unwrap_or(0);
         if index >= history_len {
@@ -1453,7 +1455,7 @@ impl CreditScoreContract {
         }
         let start_idx: u32 = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistoryStart(sme.clone()))
             .unwrap_or(0);
         let max_history = max_payment_history(&env);
@@ -1465,7 +1467,7 @@ impl CreditScoreContract {
 
     pub fn get_payment_history_length(env: Env, sme: Address) -> u32 {
         env.storage()
-            .instance()
+            .persistent()
             .get(&DataKey::PaymentHistory(sme))
             .unwrap_or(0)
     }

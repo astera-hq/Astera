@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { timingSafeEqual } from 'crypto';
 import { monitorService } from '../../../lib/monitoring';
 import { checkRateLimit, getClientIdentifier, getRateLimitHeaders } from '@/lib/rateLimiter';
 
@@ -10,13 +11,18 @@ let cachedResponse: { data: unknown; timestamp: number } | null = null;
 function verifyCronSecret(request: Request): boolean {
   const authHeader = request.headers.get('Authorization');
   const cronSecret = process.env.CRON_SECRET;
-  
+
   if (!cronSecret) {
     console.warn('[monitor] CRON_SECRET not configured — polling endpoint is public');
     return false;
   }
-  
-  return authHeader === `Bearer ${cronSecret}`;
+
+  const expected = `Bearer ${cronSecret}`;
+  try {
+    return timingSafeEqual(Buffer.from(authHeader || ''), Buffer.from(expected));
+  } catch {
+    return false;
+  }
 }
 
 export async function GET(request: Request) {

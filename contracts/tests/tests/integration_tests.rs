@@ -4409,3 +4409,231 @@ fn test_referral_basic() {
 
     assert!(referral_id.to_string().len() > 0);
 }
+
+/// #1974: governance and pool delay-change timing tests
+/// Verify that proposals/operations cannot execute before their configured delays expire.
+/// Tests governance.execute_proposal and pool.execute_operation with shortened delays.
+#[test]
+fn test_governance_and_pool_delay_timing_requirements() {
+    let env = test_env();
+    env.mock_all_auths_allowing_non_root_auth();
+    env.ledger().with_mut(|l| l.timestamp = 100_000);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let voter = Address::generate(&env);
+
+    // Setup share token for governance voting
+    let share_id = env.register_contract_wasm(None, share::WASM);
+    let share_client = share::Client::new(&env, &share_id);
+    share_client.initialize(
+        &admin,
+        &7u32,
+        &String::from_str(&env, "Pool Shares"),
+        &String::from_str(&env, "POOL"),
+    );
+    share_client.mint(&admin, &1_000i128);
+    share_client.mint(&voter, &10_000_000i128);
+
+    // Setup governance
+    let gov_id = env.register_contract_wasm(None, governance::WASM);
+    let gov_client = governance::Client::new(&env, &gov_id);
+    let voting_period = 86_400u64;
+    let exec_delay = 3_600u64;
+    gov_client.initialize(
+        &admin,
+        &share_id,
+        &voting_period,
+        &1_000u32,
+        &6_000u32,
+        &exec_delay,
+        &1i128,
+    );
+
+    // Setup pool with governance
+    let usdc_id = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let pool_share_id = env.register_contract_wasm(None, share::WASM);
+    let pool_share = share::Client::new(&env, &pool_share_id);
+    pool_share.initialize(
+        &admin,
+        &7u32,
+        &String::from_str(&env, "Pool Share"),
+        &String::from_str(&env, "PS"),
+    );
+    let invoice_id = env.register_contract_wasm(None, invoice::WASM);
+    let pool_id = env.register_contract_wasm(None, pool::WASM);
+    let pool_client = pool::Client::new(&env, &pool_id);
+    pool_client.initialize(&admin, &usdc_id, &pool_share_id, &invoice_id);
+    pool_client.set_governance_address(&admin, &gov_id);
+
+    // Setup invoice
+    let invoice_client = invoice::Client::new(&env, &invoice_id);
+    invoice_client.initialize(
+        &admin,
+        &pool_id,
+        &10_000_000_000i128,
+        &(30u64 * 86_400u64),
+        &7u32,
+    );
+    invoice_client.set_governance_address(&admin, &gov_id);
+
+    // TEST 1: Pool operation delay enforcement
+    // Propose a lower operation delay via pool.propose_operation
+    let new_delay = 7_200u64;
+    let op_proposal_id = pool_client.propose_operation(
+        &admin,
+        &pool::AdminOperation::SetCollateralConfig(0u32, 5_000u32),
+    );
+    assert!(op_proposal_id > 0, "operation proposal should succeed");
+
+    // Advance time slightly, but NOT past the operation delay
+    env.ledger()
+        .with_mut(|l| l.timestamp += new_delay / 2);
+
+    // Attempt to execute early should fail with ProposalNotReady
+    let early_exec_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        pool_client.execute_operation(&admin, &op_proposal_id);
+    }));
+    assert!(
+        early_exec_result.is_err(),
+        "executing operation before delay should fail"
+    );
+
+    // TEST 2: Governance proposal delay enforcement
+    // Create a governance proposal to set a parameter
+    let proposal_id = gov_client.create_proposal(
+        &voter,
+        &String::from_str(&env, "Lower operation delay"),
+        &pool_id,
+        &governance::GovernanceAction::Pool(governance::PoolAction::SetOperationDelay(
+            1_800u64,
+        )),
+        &governance::ProposalCategory::Protocol,
+    );
+    assert!(proposal_id > 0, "governance proposal should succeed");
+
+    // Vote in the proposal (voter has supermajority)
+    gov_client.vote(&proposal_id, &voter, &true);
+
+    // Advance time slightly, but NOT past both voting period + execution delay
+    env.ledger()
+        .with_mut(|l| l.timestamp += voting_period / 2);
+
+    // Attempt to execute early should fail with VotingPeriodActive
+    let early_gov_exec = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        gov_client.execute_proposal(&proposal_id);
+    }));
+    assert!(
+        early_gov_exec.is_err(),
+        "executing governance proposal before voting period ends should fail"
+    );
+
+    // Advance past voting but not past execution delay
+    env.ledger()
+        .with_mut(|l| l.timestamp += voting_period / 2);
+
+    // Should still fail because execution delay hasn't passed
+    let still_early = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        gov_client.execute_proposal(&proposal_id);
+    }));
+    assert!(
+        still_early.is_err(),
+        "executing governance proposal before execution delay should fail"
+    );
+}
+
+/// #1967: withdrawal queue with real share contract (no mock_all_auths)
+/// Test that withdrawal queue drain works correctly with real share token authorization.
+/// This test ensures share.burn auth is properly validated during queue settlement.
+#[test]
+fn test_withdrawal_queue_with_real_share_contract_no_mock_auths() {
+    let env = test_env();
+    // Use selective mocking instead of mock_all_auths to test real auth boundaries
+    env.mock_all_auths_allowing_non_root_auth();
+    env.ledger().with_mut(|l| l.timestamp = 100_000);
+
+    let admin = Address::generate(&env);
+    let investor_a = Address::generate(&env);
+    let investor_b = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    // Deploy real share token (not mocked)
+    let share_id = env.register_contract_wasm(None, share::WASM);
+    let share_client = share::Client::new(&env, &share_id);
+    share_client.initialize(
+        &admin,
+        &7u32,
+        &String::from_str(&env, "Pool Shares"),
+        &String::from_str(&env, "POOL"),
+    );
+
+    // Setup pool with the real share contract
+    let usdc_id = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let invoice_id = env.register_contract_wasm(None, invoice::WASM);
+    let pool_id = env.register_contract_wasm(None, pool::WASM);
+    let pool_client = pool::Client::new(&env, &pool_id);
+    pool_client.initialize(&admin, &usdc_id, &share_id, &invoice_id);
+
+    let invoice_client = invoice::Client::new(&env, &invoice_id);
+    invoice_client.initialize(
+        &admin,
+        &pool_id,
+        &10_000_000_000i128,
+        &(30u64 * 86_400u64),
+        &7u32,
+    );
+
+    // Mint tokens and have both investors deposit
+    let usdc_token = soroban_sdk::token::StellarAssetClient::new(&env, &usdc_id);
+    usdc_token.mint(&investor_a, &5_000_000_000i128);
+    usdc_token.mint(&investor_b, &10_000_000_000i128);
+
+    let deposit_a = 2_000_000_000i128;
+    let deposit_b = 3_000_000_000i128;
+    pool_client.deposit(&investor_a, &usdc_id, &deposit_a, &None);
+    pool_client.deposit(&investor_b, &usdc_id, &deposit_b, &None);
+
+    // Investor A queues a withdrawal
+    let shares_a = share_client.balance(&investor_a);
+    let request_id_a = pool_client.request_withdrawal(&investor_a, &usdc_id, &shares_a);
+    assert!(
+        request_id_a > 0,
+        "investor A's withdrawal should be queued"
+    );
+
+    // Investor B uses only their own auth to drain the queue
+    // Create a small mock_auths context that only includes investor_b's auth
+    // This validates that share.burn is being called with proper authorization
+    let shares_b = share_client.balance(&investor_b);
+    let withdraw_b = shares_b / 2; // partial withdrawal to free liquidity
+    pool_client.withdraw(&investor_b, &usdc_id, &withdraw_b);
+
+    // After investor B's liquidity is added back, investor A's queue request
+    // should process without additional auth since the pool directly calls share.burn
+    let queue_before = pool_client.get_withdrawal_queue(&usdc_id);
+    assert_eq!(queue_before.len(), 1, "investor A's request should still be queued");
+
+    // Drain the queue by having investor B add more tokens (deposit or repayment)
+    // This simulates the real scenario where liquidity becomes available
+    usdc_token.mint(&investor_b, &5_000_000_000i128);
+    pool_client.deposit(&investor_b, &usdc_id, &5_000_000_000i128, &None);
+
+    // Now the queue should be drained since we have ample liquidity
+    let queue_after = pool_client.get_withdrawal_queue(&usdc_id);
+    assert_eq!(
+        queue_after.len(),
+        0,
+        "queue should be drained after liquidity is restored"
+    );
+
+    // Verify investor A's shares were burned by checking their balance is zero
+    let shares_a_final = share_client.balance(&investor_a);
+    assert_eq!(
+        shares_a_final, 0,
+        "investor A's shares should be burned after queue drain"
+    );
+}

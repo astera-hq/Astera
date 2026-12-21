@@ -468,6 +468,15 @@
       "ofTotal": "{pct}% of total"
     },
     "defaults": {
+      "liquidateSection": "Defaulted Invoices Ready to Liquidate",
+      "liquidate": "Liquidate",
+      "liquidating": "Liquidating...",
+      "noDefaulted": "No defaulted invoices awaiting liquidation.",
+      "liquidateModalTitle": "Liquidate Invoice #{id}",
+      "liquidateModalDesc": "This liquidates defaulted Invoice #{id}. Expected write-off: {amount} of principal, recorded against the pool. This action cannot be undone.",
+      "liquidateConfirmLabel": "Liquidate",
+      "liquidateSuccess": "Invoice #{id} has been liquidated.",
+      "liquidateFailed": "Failed to liquidate invoice.",
       "title": "Overdue Invoices",
       "description": "Monitor and manage invoices that have passed their due date without repayment.",
       "actionRequired": "Action Required",
@@ -728,6 +737,7 @@
       "transactionFailed": "Transaction failed."
     },
     "governance": {
+      "voteUnavailable": "Voting is unavailable until voter share balances are loaded.",
       "title": "Governance Proposals",
       "description": "Create, vote on, and execute governance proposals for protocol parameter changes.",
       "createProposal": "Create Proposal",
@@ -947,6 +957,11 @@
     "withdrawalQueue": "Withdrawal queue",
     "queuePosition": "Position {pos} with {capital} ahead",
     "estimatedWait": "Estimated wait: {wait} (estimate, not a guarantee)",
+    "adjustPlaceholder": "New amount",
+    "adjustWithdrawal": "Update amount",
+    "inflowEta": "Estimated wait at current inflow rate: {wait} (estimate)",
+    "toastAdjustSubmitted": "Withdrawal request updated to {amount}.",
+    "toastFailedAdjust": "Failed to update withdrawal request.",
     "nearestInvoiceDue": "Nearest invoice due",
     "noActiveDueDate": "No active invoice due date",
     "cancelRequest": "Cancel request",
@@ -1288,7 +1303,7 @@
       "multiplierBps": "Multiplier bps",
       "guidelines": "Guidelines",
       "coverageRatioFloorDesc": "New coverage purchases are rejected once the reserve's coverage ratio would fall below this floor — raising it protects solvency at the cost of rejecting more purchases during high demand.",
-      "minReserveDesc": "Purely informational — it drives the "Healthy"/"Needs top-up" signal shown here, it does not block purchases or claims on its own.",
+      "minReserveDesc": "Purely informational — it drives the \"Healthy\"/\"Needs top-up\" signal shown here, it does not block purchases or claims on its own.",
       "riskTiersDesc": "Resolved by credit-score range; a score outside every configured tier falls back to the default risk multiplier, which should stay conservative (high) since missing data is itself a risk signal."
     },
     "tranches": {

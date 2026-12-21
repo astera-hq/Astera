@@ -6,12 +6,22 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import { useStore } from '@/lib/store';
 import { getMaxInvoiceAmount, getInvoiceClient, sdkSigner } from '@/lib/sdk';
+import { hashInvoiceTerms } from '@/lib/invoiceDocumentHash';
 import { toStroops, nativeToScVal, Address, xdr, INVOICE_CONTRACT_ID } from '@/lib/stellar';
 import { simulateContractCall } from '@/lib/simulateFee';
 import { useTransactionSimulation } from '@/hooks/useTransactionSimulation';
 import EstimatedFee from '@/components/EstimatedFee';
 import GlossaryTerm from '@/components/GlossaryTerm';
 import { getInvoiceTemplate, upsertInvoiceTemplate } from '@/lib/invoiceTemplates';
+
+async function hashMetadataUri(uri: string): Promise<string> {
+  if (!uri) return '';
+  const encoder = new TextEncoder();
+  const data = encoder.encode(uri);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 const MIN_AMOUNT = 10;
 const DEFAULT_MAX_AMOUNT = 1_000_000;
@@ -145,6 +155,16 @@ export default function NewInvoicePage() {
     toast.success('Template saved.');
   }
 
+  const [verificationHash, setVerificationHash] = useState('');
+
+  useEffect(() => {
+    if (form.metadataUri.trim()) {
+      hashMetadataUri(form.metadataUri.trim()).then(setVerificationHash);
+    } else {
+      setVerificationHash('');
+    }
+  }, [form.metadataUri]);
+
   const errors = validateForm(form, maxAmount);
   const isValid = Object.keys(errors).length === 0;
 
@@ -161,14 +181,14 @@ export default function NewInvoicePage() {
         nativeToScVal(amountStroops, { type: 'i128' }),
         nativeToScVal(dueTimestamp, { type: 'u64' }),
         nativeToScVal(form.description, { type: 'string' }),
-        nativeToScVal('frontend-placeholder-hash', { type: 'string' }),
+        nativeToScVal(verificationHash, { type: 'string' }),
         form.metadataUri.trim()
           ? nativeToScVal(form.metadataUri.trim(), { type: 'string' })
           : xdr.ScVal.scvVoid(),
       ],
       wallet.address,
     );
-  }, [form, wallet.address, isValid]);
+  }, [form, wallet.address, isValid, verificationHash]);
 
   const simulation = useTransactionSimulation(simulateCreate, isValid && !!wallet.address);
 
@@ -193,6 +213,16 @@ export default function NewInvoicePage() {
       const dueTimestamp = Math.floor(new Date(form.dueDate).getTime() / 1000);
       const amountStroops = toStroops(parseFloat(form.amount));
 
+      const metadataUri = form.metadataUri.trim() || undefined;
+      // Hash of the invoice terms, stored as the on-chain document hash.
+      const documentHash = await hashInvoiceTerms({
+        debtor: form.debtor.trim(),
+        amountStroops,
+        dueTimestamp,
+        description: form.description,
+        metadataUri,
+      });
+
       await getInvoiceClient().createInvoice({
         signer: await sdkSigner(wallet.address),
         owner: wallet.address,
@@ -200,7 +230,8 @@ export default function NewInvoicePage() {
         amount: amountStroops,
         dueDate: dueTimestamp,
         description: form.description,
-        verificationHash: 'frontend-placeholder-hash',
+        verificationHash: verificationHash,
+        metadataUri: form.metadataUri.trim() || undefined,
       });
       toast.success('Invoice tokenized successfully!');
       router.push('/dashboard');

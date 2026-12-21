@@ -35,6 +35,23 @@ const config: ComplianceConfig = {
   rescreenCheckIntervalMs: parseInt(process.env.RESCREEN_CHECK_INTERVAL_MS || String(60 * 60 * 1000), 10),
 };
 
+const isProduction = process.env.NODE_ENV === 'production';
+const allowMockScreener = process.env.ALLOW_MOCK_SCREENER === 'true';
+const useMockScreener = !config.screeningProviderUrl;
+
+if (isProduction && useMockScreener && !allowMockScreener) {
+  console.error(
+    'Error: SCREENING_PROVIDER_URL is not configured in production. Set ALLOW_MOCK_SCREENER=true to explicitly use the demo screener.',
+  );
+  process.exit(1);
+}
+
+if (useMockScreener) {
+  console.warn(
+    '⚠️  Using MockScreener (demo mode) — real sanctions screening is disabled. Set SCREENING_PROVIDER_URL to enable production screening.',
+  );
+}
+
 const screener: ScreenerProvider = config.screeningProviderUrl
   ? new HttpScreenerProvider(
       config.screeningProviderUrl,

@@ -5,8 +5,9 @@ type LookupAll = (
   options: { all: true },
 ) => Promise<readonly { address: string; family: number }[]>;
 
-// RFC 1918 private ranges, loopback, link-local, cloud metadata, and
-// unspecified. Applied to both IPv4 and (after decoding) IPv4-mapped IPv6.
+// RFC 1918 private ranges, loopback, link-local, cloud metadata,
+// unspecified, CGNAT (RFC 6598), and multicast. Applied to both IPv4 and
+// (after decoding) IPv4-mapped IPv6.
 const PRIVATE_IPV4_PATTERNS = [
   /^127\./,
   /^10\./,
@@ -14,9 +15,18 @@ const PRIVATE_IPV4_PATTERNS = [
   /^192\.168\./,
   /^169\.254\./,
   /^0\./,
+  /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./,
+  /^22[4-9]\./,
+  /^23\d\./,
 ];
 
-const PRIVATE_IPV6_PATTERNS = [/^::1$/, /^fc00:/i, /^fe80:/i];
+const PRIVATE_IPV6_PATTERNS = [
+  /^::1$/,
+  /^fc00:/i,
+  /^fd00:/i,
+  /^fe80:/i,
+  /^ff00:/i,
+];
 
 const BLOCKED_HOSTNAMES = new Set([
   '169.254.169.254',
@@ -66,5 +76,45 @@ export async function isSafeWebhookUrl(
   } catch {
     // Fail closed when the destination cannot be resolved.
     return false;
+  }
+}
+
+/** Get a validated address for a webhook URL after confirming it's safe. */
+export async function validateAndGetAddress(
+  rawUrl: string,
+  lookup: LookupAll = (hostname, options) => dns.lookup(hostname, options),
+): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS URLs are allowed');
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (BLOCKED_HOSTNAMES.has(hostname)) {
+    throw new Error('Blocked hostname');
+  }
+
+  try {
+    const addresses = await lookup(hostname, { all: true });
+    if (addresses.length === 0) {
+      throw new Error('No addresses resolved');
+    }
+
+    const publicAddresses = addresses.filter(
+      ({ address, family }) => !isPrivateAddress(address, family),
+    );
+    if (publicAddresses.length === 0) {
+      throw new Error('No public addresses available');
+    }
+
+    return publicAddresses[0]!.address;
+  } catch (e) {
+    throw e instanceof Error ? e : new Error('Failed to resolve address');
   }
 }

@@ -147,9 +147,9 @@ not values that the invoice monitor can safely infer.
 
 `scripts/monitor_invoices.ts` is the polling entry point. It reads the invoice
 count, grace period, and invoice records, and submits `mark_defaulted` for
-funded invoices whose deadline has passed. It currently does **not** execute
-pool liquidation, file insurance claims, or create collateral sales. Those
-steps require separate transactions and state checks described above.
+funded invoices whose deadline has passed. Optionally, it can execute the
+post-default pipeline: seizing collateral through the pool and filing insurance
+claims. These steps are behind feature flags and can be disabled.
 
 A production keeper workflow should:
 
@@ -159,11 +159,12 @@ A production keeper workflow should:
 2. Read current invoice status and grace-period override before submitting
    `mark_defaulted`; treat an already-defaulted invoice as a resumable state.
 3. Wait for transaction confirmation before submitting the next transaction.
-4. After confirming `Defaulted`, call `pool.liquidate_invoice` and verify
-   `liq_seized`/settled collateral state.
-5. If an insurance contract is configured, call `insurance.file_claim` in a
-   later transaction and record the returned payout or the explicit reason
-   no payout was made.
+4. After confirming `Defaulted`, optionally call `pool.liquidate_invoice`
+   (enabled via `SEIZE_COLLATERAL=true`) and verify `liq_seized`/settled
+   collateral state. Log the result.
+5. If configured, optionally call `insurance.file_claim` (enabled via
+   `FILE_INSURANCE_CLAIM=true`) in a later transaction and record the returned
+   payout or the explicit reason no payout was made. Log the result.
 6. Do not automatically auction pool-held collateral until a reviewed
    pool-to-auction contract integration exists; the current seller-auth model
    does not let a keeper consign pool-held assets.
@@ -181,6 +182,23 @@ INVOICE_CONTRACT_ID=... KEEPER_SECRET_KEY=... \
   NETWORK_PASSPHRASE="Test SDF Network ; September 2015" \
   RUN_ONCE=true npx tsx monitor_invoices.ts
 ```
+
+To enable the post-default pipeline (collateral seizure and insurance claims):
+
+```bash
+INVOICE_CONTRACT_ID=... KEEPER_SECRET_KEY=... \
+  POOL_CONTRACT_ID=... INSURANCE_CONTRACT_ID=... \
+  SEIZE_COLLATERAL=true FILE_INSURANCE_CLAIM=true \
+  RUN_ONCE=true npx tsx monitor_invoices.ts
+```
+
+Environment variables:
+- `SEIZE_COLLATERAL` (default: false) — if "true", call `pool.liquidate_invoice`
+  after marking defaulted
+- `FILE_INSURANCE_CLAIM` (default: false) — if "true", call `insurance.file_claim`
+  after liquidation
+- `POOL_CONTRACT_ID` (required if `SEIZE_COLLATERAL=true`)
+- `INSURANCE_CONTRACT_ID` (required if `FILE_INSURANCE_CLAIM=true`)
 
 For continuous polling, omit `RUN_ONCE=true` and set
 `POLL_INTERVAL_MS` (default: 60000). Use a dedicated signer, keep its secret

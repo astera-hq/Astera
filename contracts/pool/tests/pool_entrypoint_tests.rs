@@ -383,6 +383,8 @@ fn settlement(f: &Fx, m: &Market, price: i128) -> ListingSettlement {
         is_co_funding: false,
         amount_or_bps: PRINCIPAL as u64,
         price,
+        fee_bps: 0,
+        treasury: None,
     }
 }
 
@@ -438,6 +440,8 @@ fn market_settle_listing_rejects_when_no_market_configured() {
         is_co_funding: false,
         amount_or_bps: 1,
         price: 1,
+        fee_bps: 0,
+        treasury: None,
     };
     let r = f.pool.try_market_settle_listing(&market, &s);
     assert_eq!(r.unwrap_err().unwrap(), PoolError::NotInitialized);

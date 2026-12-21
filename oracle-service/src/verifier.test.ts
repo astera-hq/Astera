@@ -373,4 +373,169 @@ describe("Verifier", () => {
       assert.deepEqual(verified, [1n, 2n, 3n, 4n, 5n]);
     });
   });
+
+  describe("document verification fixtures", () => {
+    const VALID_DOCUMENT_CONTENT = new TextEncoder().encode(
+      JSON.stringify({
+        invoiceNumber: "INV-2024-001",
+        amount: 1000,
+        debtor: "ACME Corp",
+      }),
+    );
+
+    async function hashContent(content: Uint8Array): Promise<string> {
+      const hashBuffer = await crypto.subtle.digest("SHA-256", content);
+      const hashArray = Array.from(new Uint8Array(hashBuffer));
+      return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    it("approves verification with a valid document and matching hash", async () => {
+      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/invoice.json",
+        verification_hash: validHash,
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async () => ({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
+        } as Response)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(100n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, true);
+      assert.match(verdict.reason, /verified/i);
+    });
+
+    it("rejects verification when document hash mismatches", async () => {
+      const wrongHash = "0000000000000000000000000000000000000000000000000000000000000000";
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/invoice.json",
+        verification_hash: wrongHash,
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async () => ({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
+        } as Response)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(101n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /hash mismatch/i);
+    });
+
+    it("rejects verification when document URI is unreachable", async () => {
+      currentClient = makeClient({
+        metadata_uri: "https://unreachable.invalid/invoice.json",
+        verification_hash: "somehash",
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async () => {
+          throw new TypeError("Failed to fetch");
+        }),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(102n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /unreachable|failed/i);
+    });
+
+    it("rejects verification when document returns HTTP error", async () => {
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/missing.json",
+        verification_hash: "somehash",
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async () => ({
+          ok: false,
+          status: 404,
+          statusText: "Not Found",
+          arrayBuffer: async () => new ArrayBuffer(0),
+        } as Response)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(103n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /404|not found/i);
+    });
+
+    it("handles IPFS URIs correctly", async () => {
+      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
+      currentClient = makeClient({
+        metadata_uri: "ipfs://bafkreieabc123def456",
+        verification_hash: validHash,
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async (url: string) => {
+          assert.match(url as string, /gateway.pinata.cloud.*ipfs/);
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
+          } as Response;
+        }),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(104n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, true);
+    });
+
+    it("handles Arweave URIs correctly", async () => {
+      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
+      currentClient = makeClient({
+        metadata_uri: "ar://abc123def456",
+        verification_hash: validHash,
+      });
+
+      stubs.push(
+        mock.method(global, "fetch", async (url: string) => {
+          assert.match(url as string, /arweave.net/);
+          return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
+          } as Response;
+        }),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(105n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, true);
+    });
+  });
 });
