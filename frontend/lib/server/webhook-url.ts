@@ -5,8 +5,9 @@ type LookupAll = (
   options: { all: true },
 ) => Promise<readonly { address: string; family: number }[]>;
 
-// RFC 1918 private ranges, loopback, link-local, cloud metadata, and
-// unspecified. Applied to both IPv4 and (after decoding) IPv4-mapped IPv6.
+// RFC 1918 private ranges, loopback, link-local, cloud metadata,
+// unspecified, CGNAT (RFC 6598), and multicast. Applied to both IPv4 and
+// (after decoding) IPv4-mapped IPv6.
 const PRIVATE_IPV4_PATTERNS = [
   /^127\./,
   /^10\./,
@@ -14,9 +15,18 @@ const PRIVATE_IPV4_PATTERNS = [
   /^192\.168\./,
   /^169\.254\./,
   /^0\./,
+  /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./,
+  /^22[4-9]\./,
+  /^23\d\./,
 ];
 
-const PRIVATE_IPV6_PATTERNS = [/^::1$/, /^fc00:/i, /^fe80:/i];
+const PRIVATE_IPV6_PATTERNS = [
+  /^::1$/,
+  /^fc00:/i,
+  /^fd00:/i,
+  /^fe80:/i,
+  /^ff00:/i,
+];
 
 const BLOCKED_HOSTNAMES = new Set([
   '169.254.169.254',
