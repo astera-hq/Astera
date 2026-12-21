@@ -1974,8 +1974,23 @@ impl CreditScoreContract {
             .get(&DataKey::ProposedWasmHash)
             .expect("no wasm hash proposed");
         env.deployer().update_current_contract_wasm(wasm_hash);
+        // #1906: clear the stored upgrade proposal so it cannot be replayed.
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
         env.events()
             .publish((EVT, symbol_short!("upgraded")), (admin, now));
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        // #1906: cancel a proposed upgrade; requires a proposal to exist.
+        if !env.storage().instance().has(&DataKey::ProposedWasmHash) {
+            panic_with_error!(&env, CreditScoreError::NoUpgradeProposed);
+        }
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((EVT, symbol_short!("upg_cancel")), (admin));
     }
 
     /// Propose an admin key rotation (#565).
