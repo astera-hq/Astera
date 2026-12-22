@@ -24,11 +24,15 @@ pub fn distribute_waterfall_repayment(
         .unwrap_or_else(|| panic_with_error!(env, TrancheError::PoolNotFound));
 
     // Get invoice exposure to determine senior principal for this invoice
+    let exposure_key = DataKey::InvoiceExposure(invoice_id);
     let exposure: InvoiceTrancheExposure = env
         .storage()
-        .instance()
-        .get(&DataKey::InvoiceExposure(invoice_id))
+        .persistent()
+        .get(&exposure_key)
         .unwrap_or_else(|| panic_with_error!(env, TrancheError::ExposureNotFound));
+    env.storage()
+        .persistent()
+        .extend_ttl(&exposure_key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
 
     // Calculate waterfall split
     let (senior_amount, junior_amount) = calculate_waterfall_split(
@@ -55,7 +59,7 @@ pub fn distribute_waterfall_repayment(
         .set(&DataKey::Pool(token.clone()), &pool);
 
     env.storage()
-        .instance()
+        .persistent()
         .remove(&DataKey::InvoiceExposure(invoice_id));
 
     env.events().publish(
@@ -74,11 +78,15 @@ pub fn allocate_loss(env: &Env, token: Address, invoice_id: u64, shortfall: i128
         .unwrap_or_else(|| panic_with_error!(env, TrancheError::PoolNotFound));
 
     // Get invoice exposure
+    let exposure_key = DataKey::InvoiceExposure(invoice_id);
     let exposure: InvoiceTrancheExposure = env
         .storage()
-        .instance()
-        .get(&DataKey::InvoiceExposure(invoice_id))
+        .persistent()
+        .get(&exposure_key)
         .unwrap_or_else(|| panic_with_error!(env, TrancheError::ExposureNotFound));
+    env.storage()
+        .persistent()
+        .extend_ttl(&exposure_key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
 
     // Calculate loss allocation
     let junior_remaining = pool.junior.deployed + pool.junior.available;
@@ -128,7 +136,7 @@ pub fn allocate_loss(env: &Env, token: Address, invoice_id: u64, shortfall: i128
         .set(&DataKey::Pool(token.clone()), &pool);
 
     env.storage()
-        .instance()
+        .persistent()
         .remove(&DataKey::InvoiceExposure(invoice_id));
 
     env.events().publish(

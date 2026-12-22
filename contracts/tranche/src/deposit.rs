@@ -25,7 +25,16 @@ pub fn deposit(env: &Env, investor: Address, token: Address, tranche: TrancheCla
 
     let key = DataKey::Investor(investor.clone(), token.clone(), tranche);
 
-    let mut position: InvestorPosition = env.storage().instance().get(&key).unwrap_or_default();
+    let mut position: InvestorPosition = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_default();
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
+    }
 
     // Shares are priced against the pool as it was before this deposit (#1933).
     let (pre_deposit_value, pre_total_shares) = match tranche {
@@ -71,7 +80,10 @@ pub fn deposit(env: &Env, investor: Address, token: Address, tranche: TrancheCla
         TrancheClass::Junior => pool.junior.total_shares += shares_to_mint,
     }
 
-    env.storage().instance().set(&key, &position);
+    env.storage().persistent().set(&key, &position);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
     env.storage()
         .instance()
         .set(&DataKey::Pool(token.clone()), &pool);
