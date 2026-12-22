@@ -15,6 +15,7 @@ import {
   getLiquidityForecast,
   getTrancheInvestorPosition,
   getPoolClient,
+  getReferralClient,
   sdkSigner,
 } from '@/lib/sdk';
 import { formatUSDC, stablecoinLabel, toStroops } from '@/lib/stellar';
@@ -193,6 +194,8 @@ export default function PortfolioPage() {
   const [requestAmounts, setRequestAmounts] = useState<Record<string, string>>({});
   const [adjustAmounts, setAdjustAmounts] = useState<Record<string, string>>({});
   const [queueActionLoading, setQueueActionLoading] = useState<Record<string, boolean>>({});
+  const [referralRewards, setReferralRewards] = useState<Record<string, bigint>>({});
+  const [referralClaimLoading, setReferralClaimLoading] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     if (!wallet.connected || !wallet.address) return;
@@ -223,6 +226,13 @@ export default function PortfolioPage() {
         }),
       );
       setRows(rowData);
+      const rewards = await Promise.all(
+        tokens.map(async (token) => [
+          token,
+          await getReferralClient().getPendingReward(wallet.address!, token).catch(() => 0n),
+        ] as const),
+      );
+      setReferralRewards(Object.fromEntries(rewards));
       setLastRefresh(new Date());
       if (rowData.length > 1) {
         const initial: Record<string, boolean> = {};
@@ -323,6 +333,24 @@ export default function PortfolioPage() {
       toast.error(e instanceof Error ? e.message : t('toastFailedDrain'));
     } finally {
       setQueueActionLoading((p) => ({ ...p, [token]: false }));
+    }
+  }
+
+  async function handleClaimReferralRewards(token: string) {
+    if (!wallet.address) return;
+    setReferralClaimLoading((p) => ({ ...p, [token]: true }));
+    try {
+      await getReferralClient().claimRewards({
+        signer: await withSigner(),
+        referrer: wallet.address,
+        token,
+      });
+      toast.success('Referral rewards claimed');
+      await load();
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : 'Failed to claim referral rewards');
+    } finally {
+      setReferralClaimLoading((p) => ({ ...p, [token]: false }));
     }
   }
 
@@ -467,6 +495,32 @@ export default function PortfolioPage() {
             <StatCard label={t('yieldEarned')} value={formatUSDC(totalUsdcEarned)} sub={t('cumulativeInterest')} highlight />
             <StatCard label={t('weightedApy')} value={`${(weightedApy / 100).toFixed(2)}%`} sub={t('acrossAllPositions')} />
           </div>
+
+          <section className="bg-brand-card border border-brand-border rounded-2xl p-6 mb-8">
+            <h2 className="text-brand-text font-semibold mb-1">Referral rewards</h2>
+            <p className="text-brand-muted text-sm mb-4">Accrued rewards available to claim for each accepted token.</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {rows.map(({ token }) => {
+                const reward = referralRewards[token] ?? 0n;
+                const claimLoading = referralClaimLoading[token] ?? false;
+                return (
+                  <div key={token} className="flex items-center justify-between gap-3 rounded-xl border border-brand-border bg-brand-navy/40 p-4">
+                    <div>
+                      <p className="text-brand-text font-medium">{stablecoinLabel(token)}</p>
+                      <p className="text-brand-gold font-semibold">{formatUSDC(reward)}</p>
+                    </div>
+                    <button
+                      onClick={() => handleClaimReferralRewards(token)}
+                      disabled={claimLoading || reward <= 0n}
+                      className="px-3 py-1.5 text-xs rounded-lg bg-brand-gold text-black font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
+                    >
+                      {claimLoading ? 'Claiming…' : 'Claim'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
 
           {/* Pool utilisation */}
           <div className="bg-brand-card border border-brand-border rounded-2xl p-6 mb-8">

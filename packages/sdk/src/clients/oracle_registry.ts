@@ -53,6 +53,19 @@ export class OracleRegistryClient extends BaseClient {
     );
   }
 
+  async deregister(params: {
+    signer: Signer;
+    operator: string;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.operator,
+      'deregister_oracle',
+      [new Address(params.operator).toScVal()],
+      params.onProgress,
+    );
+  }
+
   async vote(params: {
     signer: Signer;
     oracle: string;

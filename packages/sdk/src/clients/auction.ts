@@ -4,6 +4,38 @@ import { Errors as AuctionErrors } from '../generated/auction';
 import type { ClientConfig, CollateralRiskConfig, CollateralSale, TransactionProgress } from '../types';
 import type { Signer } from '../types';
 
+export interface InvoiceAuction {
+  auctionId: bigint;
+  invoiceId: bigint;
+  sme: string;
+  token: string;
+  principal: bigint;
+  targetDiscountBps: number;
+  openedAt: number;
+  durationSecs: number;
+  status: 'Open' | 'Clearing' | 'Settled' | 'Cancelled';
+  winningBid?: string;
+  winningDiscountBps?: number;
+}
+
+function invoiceAuctionFromRaw(raw: Record<string, unknown>): InvoiceAuction {
+  const status = Array.isArray(raw.status) ? raw.status[0] : raw.status;
+  return {
+    auctionId: BigInt(String(raw.auction_id)),
+    invoiceId: BigInt(String(raw.invoice_id)),
+    sme: raw.sme as string,
+    token: raw.token as string,
+    principal: BigInt(String(raw.principal)),
+    targetDiscountBps: Number(raw.target_discount_bps),
+    openedAt: Number(raw.opened_at),
+    durationSecs: Number(raw.duration_secs),
+    status: status as InvoiceAuction['status'],
+    winningBid: (raw.winning_bid as string | undefined) ?? undefined,
+    winningDiscountBps:
+      raw.winning_discount_bps != null ? Number(raw.winning_discount_bps) : undefined,
+  };
+}
+
 // #1036: collateral-liquidation Dutch auction + risk-response satellite —
 // reads pool's public getters, tracks the at-risk flag in its own storage,
 // and drives pool's trusted `risk_liquidate_collateral` entrypoint to seize
@@ -217,6 +249,123 @@ export class AuctionClient extends BaseClient {
       throw new Error(`Simulation failed: ${sim.error}`);
     }
     return BigInt(String(scValToNative(sim.result!.retval)));
+  }
+
+  async listOpenSales(): Promise<CollateralSale[]> {
+    const sim = await this.simulate('list_open_sales', []);
+    if (StellarRpc.Api.isSimulationError(sim)) {
+      throw new Error(`Simulation failed: ${sim.error}`);
+    }
+    const raw = (scValToNative(sim.result!.retval) ?? []) as Record<string, unknown>[];
+    return raw.map(collateralSaleFromRaw);
+  }
+
+  async openInvoiceAuction(params: {
+    signer: Signer;
+    caller: string;
+    invoiceId: bigint | number;
+    sme: string;
+    token: string;
+    principal: bigint;
+    targetDiscountBps: number;
+    durationSecs: number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.caller,
+      'open_invoice_auction',
+      [
+        new Address(params.caller).toScVal(),
+        nativeToScVal(params.invoiceId, { type: 'u64' }),
+        new Address(params.sme).toScVal(),
+        new Address(params.token).toScVal(),
+        nativeToScVal(params.principal, { type: 'i128' }),
+        nativeToScVal(params.targetDiscountBps, { type: 'u32' }),
+        nativeToScVal(params.durationSecs, { type: 'u64' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async placeBid(params: {
+    signer: Signer;
+    investor: string;
+    auctionId: bigint | number;
+    bidAmount: bigint;
+    discountBps: number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'place_bid',
+      [
+        new Address(params.investor).toScVal(),
+        nativeToScVal(params.auctionId, { type: 'u64' }),
+        nativeToScVal(params.bidAmount, { type: 'i128' }),
+        nativeToScVal(params.discountBps, { type: 'u32' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async withdrawBid(params: {
+    signer: Signer;
+    investor: string;
+    auctionId: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.investor,
+      'withdraw_bid',
+      [
+        new Address(params.investor).toScVal(),
+        nativeToScVal(params.auctionId, { type: 'u64' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async settleInvoiceAuction(params: {
+    signer: Signer;
+    caller: string;
+    auctionId: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.caller,
+      'settle_invoice_auction',
+      [
+        new Address(params.caller).toScVal(),
+        nativeToScVal(params.auctionId, { type: 'u64' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async expireInvoiceAuction(params: {
+    signer: Signer;
+    caller: string;
+    auctionId: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.caller,
+      'expire_invoice_auction',
+      [
+        new Address(params.caller).toScVal(),
+        nativeToScVal(params.auctionId, { type: 'u64' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async getInvoiceAuction(auctionId: bigint | number): Promise<InvoiceAuction | null> {
+    const sim = await this.simulate('get_invoice_auction', [
+      nativeToScVal(auctionId, { type: 'u64' }),
+    ]);
+    if (StellarRpc.Api.isSimulationError(sim)) return null;
+    const raw = scValToNative(sim.result!.retval);
+    return raw ? invoiceAuctionFromRaw(raw as Record<string, unknown>) : null;
   }
 
   /** Permissionless: takes an open, unexpired sale at its current decayed price. */

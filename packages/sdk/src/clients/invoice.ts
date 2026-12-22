@@ -132,4 +132,57 @@ export class InvoiceClient extends BaseClient {
       params.onProgress,
     );
   }
+
+  async requestExtension(params: {
+    signer: Signer;
+    requester: string;
+    id: bigint | number;
+    newDueDate: number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.requester,
+      'request_extension',
+      [
+        nativeToScVal(params.id, { type: 'u64' }),
+        new Address(params.requester).toScVal(),
+        nativeToScVal(params.newDueDate, { type: 'u64' }),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async approveExtension(params: {
+    signer: Signer;
+    approver: string;
+    id: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.approver,
+      'approve_extension',
+      [
+        nativeToScVal(params.id, { type: 'u64' }),
+        new Address(params.approver).toScVal(),
+      ],
+      params.onProgress,
+    );
+  }
+
+  async cancelInvoice(params: {
+    signer: Signer;
+    caller: string;
+    id: bigint | number;
+    onProgress?: (progress: TransactionProgress) => void;
+  }): Promise<string> {
+    return this.buildAndSendTx(
+      params.caller,
+      'cancel_invoice',
+      [
+        nativeToScVal(params.id, { type: 'u64' }),
+        new Address(params.caller).toScVal(),
+      ],
+      params.onProgress,
+    );
+  }
 }

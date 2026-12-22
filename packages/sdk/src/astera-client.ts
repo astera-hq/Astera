@@ -1,7 +1,7 @@
 import { InvoiceClient } from './clients/invoice';
 import { PoolClient } from './clients/pool';
 import { SecondaryMarketClient } from './clients/secondary_market';
-import { AuctionClient } from './clients/auction';
+import { AuctionClient, type InvoiceAuction } from './clients/auction';
 import { CreditScoreClient } from './clients/credit_score';
 import { OracleRegistryClient } from './clients/oracle_registry';
 import { ComplianceClient } from './clients/compliance';
@@ -159,6 +159,31 @@ export class AsteraClient {
       const { signer, oracle, id, approved, reason, oracleHash, onProgress } = params;
       return this.invoiceClient.verifyInvoice({ signer, oracle, id, approved, reason, oracleHash, onProgress });
     },
+
+    requestExtension: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      requester: string;
+      id: bigint | number;
+      newDueDate: number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.invoiceClient.requestExtension(params),
+
+    approveExtension: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      approver: string;
+      id: bigint | number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.invoiceClient.approveExtension(params),
+
+    cancel: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      caller: string;
+      id: bigint | number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.invoiceClient.cancelInvoice(params),
   };
 
   public readonly pool = {
@@ -394,8 +419,61 @@ export class AsteraClient {
     getSale: (saleId: bigint | number): Promise<CollateralSale | null> =>
       this.auctionClient.getSale(saleId),
 
+    listOpenSales: (): Promise<CollateralSale[]> =>
+      this.auctionClient.listOpenSales(),
+
     currentSalePrice: (saleId: bigint | number): Promise<bigint> =>
       this.auctionClient.currentSalePrice(saleId),
+
+    openInvoiceAuction: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      caller: string;
+      invoiceId: bigint | number;
+      sme: string;
+      token: string;
+      principal: bigint;
+      targetDiscountBps: number;
+      durationSecs: number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.auctionClient.openInvoiceAuction(params),
+
+    placeBid: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      investor: string;
+      auctionId: bigint | number;
+      bidAmount: bigint;
+      discountBps: number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.auctionClient.placeBid(params),
+
+    withdrawBid: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      investor: string;
+      auctionId: bigint | number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.auctionClient.withdrawBid(params),
+
+    settleInvoiceAuction: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      caller: string;
+      auctionId: bigint | number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.auctionClient.settleInvoiceAuction(params),
+
+    expireInvoiceAuction: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      caller: string;
+      auctionId: bigint | number;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.auctionClient.expireInvoiceAuction(params),
+
+    getInvoiceAuction: (auctionId: bigint | number): Promise<InvoiceAuction | null> =>
+      this.auctionClient.getInvoiceAuction(auctionId),
 
     takeCollateralSale: (params: {
       signer: (txXdr: string) => Promise<string>;
@@ -490,6 +568,13 @@ export class AsteraClient {
       onProgress?: (progress: TransactionProgress) => void;
     }): Promise<string> =>
       this.oracleRegistryClient.register(params),
+
+    deregister: (params: {
+      signer: (txXdr: string) => Promise<string>;
+      operator: string;
+      onProgress?: (progress: TransactionProgress) => void;
+    }): Promise<string> =>
+      this.oracleRegistryClient.deregister(params),
 
     vote: (params: {
       signer: (txXdr: string) => Promise<string>;
