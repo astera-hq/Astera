@@ -194,6 +194,8 @@ pub enum PoolError {
     FundingExceedsInvoice = 102,
     // #1625: a partial top-up must use the same token as the original funding
     FundingTokenMismatch = 103,
+    // #1906: cancel_upgrade called when no upgrade has been proposed.
+    NoUpgradeProposed = 104,
 }
 
 type PoolResult<T> = Result<T, PoolError>;
@@ -269,6 +271,9 @@ const INVESTOR_DATA_TTL: u32 = LEDGERS_PER_DAY * 365;
 const COLLATERAL_WITHDRAW_TIMEOUT_SECS: u64 = 30 * SECS_PER_DAY;
 const INSTANCE_BUMP_AMOUNT: u32 = LEDGERS_PER_DAY * 30;
 const INSTANCE_LIFETIME_THRESHOLD: u32 = LEDGERS_PER_DAY * 7;
+// #1907: proposals live in persistent storage; expire unexecuted ones after
+// this many ledgers so they never bloat the ledger forever.
+const PROPOSAL_TTL_LEDGERS: u32 = LEDGERS_PER_DAY * 30;
 const UPGRADE_TIMELOCK_SECS: u64 = 86400; // 24 hours — default
 const MIN_UPGRADE_TIMELOCK_SECS: u64 = 3_600; // 1 hour minimum (#338)
 const ADMIN_CHANGE_TIMELOCK_SECS: u64 = 172_800; // 48 hours — #565
@@ -7085,8 +7090,13 @@ impl FundingPool {
             // Recompute bps from scratch off the cumulative committed amount
             // (rather than incrementally adding bps) to avoid rounding drift
             // across multiple partial commits from the same investor.
-            let new_bps = (new_investor_committed as u64 * BPS_DENOM as u64
-                / round.target_principal as u64) as u32;
+            // #1903: do the math in checked i128 instead of casting i128
+            // amounts to u64, which silently truncated large commitments and
+            // produced wrong ownership bps.
+            let new_bps = new_investor_committed
+                .checked_mul(BPS_DENOM as i128)
+                .and_then(|v| v.checked_div(round.target_principal))
+                .ok_or(PoolError::AmountOverflow)? as u32;
             if existing_bps == 0 {
                 if round.participants.len() >= MAX_CO_FUNDING_PARTICIPANTS {
                     return Err(PoolError::CoFundingTooManyParticipants);
@@ -8272,13 +8282,16 @@ impl FundingPool {
             .instance()
             .get(&token_totals_key)
             .unwrap_or_default();
-        tt.protocol_revenue = tt.protocol_revenue.saturating_sub(reward);
+        // #1909: cap the referral reward at the available protocol revenue so
+        // the shortfall is never paid out of LP liquidity without a NAV write-down.
+        let payable = reward.min(tt.protocol_revenue);
+        tt.protocol_revenue = tt.protocol_revenue - payable;
         env.storage().instance().set(&token_totals_key, &tt);
 
         let token_client = token::Client::new(env, token);
-        token_client.transfer(&env.current_contract_address(), &registry, &reward);
+        token_client.transfer(&env.current_contract_address(), &registry, &payable);
         env.events()
-            .publish((EVT, symbol_short!("ref_pay")), (referee.clone(), reward));
+            .publish((EVT, symbol_short!("ref_pay")), (referee.clone(), payable));
     }
 
     fn require_not_paused(env: &Env) {
@@ -8673,9 +8686,26 @@ impl FundingPool {
             .get(&DataKey::ProposedWasmHash)
             .ok_or(PoolError::NotInitialized)?;
         env.deployer().update_current_contract_wasm(wasm_hash);
+        // #1906: clear the stored upgrade proposal so it cannot be replayed.
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
         env.events()
             .publish((EVT, symbol_short!("upgraded")), (admin, now));
         Ok(())
+    }
+
+    pub fn cancel_upgrade(env: Env, admin: Address) -> Result<(), PoolError> {
+        admin.require_auth();
+        bump_instance(&env);
+        Self::require_admin(&env, &admin)?;
+        if !env.storage().instance().has(&DataKey::ProposedWasmHash) {
+            return Err(PoolError::NoUpgradeProposed);
+        }
+        env.storage().instance().remove(&DataKey::ProposedWasmHash);
+        env.storage().instance().remove(&DataKey::UpgradeScheduledAt);
+        env.events().publish((EVT, symbol_short!("upg_cancel")), (admin));
+        Ok(())
+
     }
 
     pub fn propose_admin_change(
@@ -8820,8 +8850,15 @@ impl FundingPool {
             cancelled: false,
         };
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
+        env.storage()
+            .persistent()
+            .extend_ttl(
+                &DataKey::Proposal(proposal_id),
+                PROPOSAL_TTL_LEDGERS,
+                PROPOSAL_TTL_LEDGERS,
+            );
 
         env.events().publish(
             (EVT, symbol_short!("op_prop")),
@@ -8838,7 +8875,7 @@ impl FundingPool {
 
         let mut proposal: Proposal = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::Proposal(proposal_id))
             .ok_or(PoolError::ProposalNotFound)?;
         if proposal.executed {
@@ -8855,7 +8892,7 @@ impl FundingPool {
         // Mark as executed before dispatch so a re-entrant call cannot replay it.
         proposal.executed = true;
         env.storage()
-            .instance()
+            .persistent()
             .set(&DataKey::Proposal(proposal_id), &proposal);
 
         let op = proposal.operation.clone();
@@ -8872,6 +8909,9 @@ impl FundingPool {
             }
         }
 
+        // #1907: prune the proposal from persistent storage so executed
+        // proposals don't bloat the ledger forever.
+        env.storage().persistent().remove(&DataKey::Proposal(proposal_id));
         env.events()
             .publish((EVT, symbol_short!("op_exec")), (admin, proposal_id, now));
         Ok(())
@@ -8901,19 +8941,14 @@ impl FundingPool {
 
         let mut proposal: Proposal = env
             .storage()
-            .instance()
+            .persistent()
             .get(&DataKey::Proposal(proposal_id))
             .ok_or(PoolError::ProposalNotFound)?;
         if proposal.executed {
             return Err(PoolError::ProposalAlreadyExecuted);
         }
-        if proposal.cancelled {
-            return Err(PoolError::ProposalAlreadyCancelled);
-        }
-        proposal.cancelled = true;
-        env.storage()
-            .instance()
-            .set(&DataKey::Proposal(proposal_id), &proposal);
+        // #1907: delete the proposal on cancel instead of leaving it in storage.
+        env.storage().persistent().remove(&DataKey::Proposal(proposal_id));
 
         env.events().publish(
             (EVT, symbol_short!("op_cncl")),
@@ -8925,7 +8960,7 @@ impl FundingPool {
     pub fn get_proposal(env: Env, proposal_id: u64) -> Option<Proposal> {
         bump_instance(&env);
         env.storage()
-            .instance()
+            .persistent()
             .get(&DataKey::Proposal(proposal_id))
     }
 
@@ -9868,6 +9903,51 @@ mod test {
         client.withdraw_revenue(&admin, &usdc, &expected_fee);
         let token_client = token::Client::new(&env, &usdc);
         assert_eq!(token_client.balance(&treasury), expected_fee);
+    }
+
+    // #1903: commit_to_invoice must compute ownership bps with checked i128
+    // math so commitments above u64::MAX don't silently truncate to wrong bps.
+    #[test]
+    fn test_commit_to_invoice_bps_above_u64_boundary() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, usdc, _share) = setup(&env);
+        let investor = Address::generate(&env);
+        let sme = Address::generate(&env);
+
+        // Amounts above u64::MAX would truncate under the old `as u64` casts.
+        let huge: i128 = (u64::MAX as i128) + 1;
+
+        mint(&env, &usdc, &investor, huge);
+        client.deposit(&investor, &usdc, &huge, &None);
+        mint(&env, &usdc, &sme, huge);
+
+        let invoice_id = 1u64;
+        client.open_co_funding(
+            &admin,
+            &OpenCoFundingRequest {
+                invoice_id,
+                token: usdc.clone(),
+                sme: sme.clone(),
+                target_principal: huge,
+                due_date: env.ledger().timestamp() + 30 * SECS_PER_DAY,
+                funding_deadline: env.ledger().timestamp() + SECS_PER_DAY,
+                min_commitment: 0,
+                max_investor_bps: 0,
+            },
+        );
+        client.commit_to_invoice(&investor, &invoice_id, &huge);
+
+        // Fully committed the round's target, so ownership bps must equal
+        // BPS_DENOM rather than a truncated/wrong value.
+        let cofund_key = DataKey::CoFundShare(invoice_id, investor.clone());
+        let bps: u32 = env.storage().persistent().get(&cofund_key).unwrap_or(0);
+        assert_eq!(bps, BPS_DENOM);
+
+        let committed_key = DataKey::CoFundCommitted(invoice_id, investor.clone());
+        let committed: i128 =
+            env.storage().persistent().get(&committed_key).unwrap_or(0);
+        assert_eq!(committed, huge);
     }
 
     // #784: fund an invoice, let its factoring fee accrue as protocol
