@@ -17,17 +17,14 @@ use soroban_sdk::{contract, contractimpl, panic_with_error, token, Address, Env}
 
 const REENTRANCY_GUARD: u64 = 1;
 
-// TWL bumping: all of the tranche contract's state (TranchePool,
-// InvestorPosition, InvoiceTrancheExposure) lives in instance() storage,
-// which is a single ledger entry shared with the contract instance itself.
-// Without extending its TTL, that entry eventually falls below the
-// persistent-entry threshold and gets archived — after which every read
-// silently falls back to the default/missing value and the pool's
-// accounting resets. Every state-touching entrypoint therefore bumps the
-// instance (and, with it, the whole pool's storage). See #1308.
+// TWL bumping: the shared contract/pool state lives in instance storage.
+// Per-investor positions and invoice exposures use persistent storage and
+// are extended independently so their TTLs don't depend on instance size.
 const LEDGERS_PER_DAY: u32 = 17_280;
 const INSTANCE_LIFETIME_THRESHOLD: u32 = LEDGERS_PER_DAY * 7; // bump once TTL drops below ~7 days
 const INSTANCE_BUMP_AMOUNT: u32 = LEDGERS_PER_DAY * 30; // restore TTL to ~30 days
+pub(crate) const PERSISTENT_TTL_THRESHOLD: u32 = LEDGERS_PER_DAY * 7;
+pub(crate) const PERSISTENT_BUMP_AMOUNT: u32 = LEDGERS_PER_DAY * 30;
 
 #[contract]
 pub struct TrancheContract;
@@ -222,9 +219,14 @@ impl TrancheContract {
         token: Address,
         tranche: TrancheClass,
     ) -> Option<state::InvestorPosition> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Investor(investor, token, tranche))
+        let key = DataKey::Investor(investor, token, tranche);
+        let position = env.storage().persistent().get(&key);
+        if position.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+        position
     }
 
     /// Previews how much more the senior tranche can accept before a deposit

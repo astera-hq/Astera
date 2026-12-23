@@ -24,7 +24,7 @@ pub fn fund_invoice_from_tranches(
     }
     if env
         .storage()
-        .instance()
+        .persistent()
         .has(&DataKey::InvoiceExposure(invoice_id))
     {
         panic_with_error!(env, TrancheError::AlreadyInitialized);
@@ -60,9 +60,11 @@ pub fn fund_invoice_from_tranches(
         senior_deployed: senior_amount,
         junior_deployed: junior_amount,
     };
+    let key = DataKey::InvoiceExposure(invoice_id);
+    env.storage().persistent().set(&key, &exposure);
     env.storage()
-        .instance()
-        .set(&DataKey::InvoiceExposure(invoice_id), &exposure);
+        .persistent()
+        .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
 
     env.storage()
         .instance()
@@ -80,7 +82,12 @@ pub fn fund_invoice_from_tranches(
 }
 
 pub fn get_invoice_exposure(env: &Env, invoice_id: u64) -> Option<InvoiceTrancheExposure> {
-    env.storage()
-        .instance()
-        .get(&DataKey::InvoiceExposure(invoice_id))
+    let key = DataKey::InvoiceExposure(invoice_id);
+    let exposure = env.storage().persistent().get(&key);
+    if exposure.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
+    }
+    exposure
 }

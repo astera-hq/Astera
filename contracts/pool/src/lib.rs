@@ -571,6 +571,8 @@ pub enum AdminOperation {
     RemoveToken(Address),
     SetCollateralConfig(i128, u32),
     SetRiskContract(Address),
+    SetSecondaryMarketContract(Address),
+    SetInsuranceContract(Address),
     SeizeCollateral(u64),
 }
 
@@ -1497,29 +1499,43 @@ fn release_collateral(env: &Env, invoice_id: u64, released_by: &Address, settled
     {
         if !col.settled {
             let col_token_client = token::Client::new(env, &col.token);
-            col_token_client.transfer(&env.current_contract_address(), &col.depositor, &col.amount);
-            col.settled = true;
-            col.released_at = settled_at;
-            env.storage()
-                .persistent()
-                .set(&DataKey::CollateralDeposit(invoice_id), &col);
-            // Extend TTL so the settled record survives 90 days post-release
-            // for audit purposes, regardless of when the invoice was originally funded.
-            env.storage().persistent().extend_ttl(
-                &DataKey::CollateralDeposit(invoice_id),
-                SETTLEMENT_COLLATERAL_TTL,
-                SETTLEMENT_COLLATERAL_TTL,
-            );
-            env.events().publish(
-                (EVT, symbol_short!("col_ret")),
-                (
-                    invoice_id,
-                    col.depositor,
-                    col.amount,
-                    released_by.clone(),
-                    settled_at,
-                ),
-            );
+            match col_token_client.try_transfer(
+                &env.current_contract_address(),
+                &col.depositor,
+                &col.amount,
+            ) {
+                Ok(Ok(_)) => {
+                    col.settled = true;
+                    col.released_at = settled_at;
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::CollateralDeposit(invoice_id), &col);
+                    env.storage().persistent().extend_ttl(
+                        &DataKey::CollateralDeposit(invoice_id),
+                        SETTLEMENT_COLLATERAL_TTL,
+                        SETTLEMENT_COLLATERAL_TTL,
+                    );
+                    env.events().publish(
+                        (EVT, symbol_short!("col_ret")),
+                        (
+                            invoice_id,
+                            col.depositor,
+                            col.amount,
+                            released_by.clone(),
+                            settled_at,
+                        ),
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    env.storage()
+                        .persistent()
+                        .set(&(symbol_short!("col_clm"), invoice_id), &true);
+                    env.events().publish(
+                        (EVT, symbol_short!("col_fail")),
+                        (invoice_id, col.depositor, col.amount, released_by.clone()),
+                    );
+                }
+            }
         }
     }
 }
@@ -4913,6 +4929,60 @@ impl FundingPool {
             .get(&DataKey::CollateralDeposit(invoice_id))
     }
 
+    pub fn is_collateral_claimable(env: Env, invoice_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get(&(symbol_short!("col_clm"), invoice_id))
+            .unwrap_or(false)
+    }
+
+    pub fn claim_collateral(env: Env, depositor: Address, invoice_id: u64) -> Result<(), PoolError> {
+        depositor.require_auth();
+        bump_instance(&env);
+        let claimable: bool = env
+            .storage()
+            .persistent()
+            .get(&(symbol_short!("col_clm"), invoice_id))
+            .unwrap_or(false);
+        if !claimable {
+            return Err(PoolError::CollateralNotFound);
+        }
+
+        let mut collateral: CollateralDeposit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::CollateralDeposit(invoice_id))
+            .ok_or(PoolError::CollateralNotFound)?;
+        if collateral.depositor != depositor {
+            return Err(PoolError::Unauthorized);
+        }
+
+        let token_client = token::Client::new(&env, &collateral.token);
+        if matches!(
+            token_client
+            .try_transfer(
+                &env.current_contract_address(),
+                &collateral.depositor,
+                &collateral.amount,
+            ),
+            Ok(Ok(_))
+        ) {
+            collateral.settled = true;
+            collateral.released_at = env.ledger().timestamp();
+            env.storage()
+                .persistent()
+                .set(&DataKey::CollateralDeposit(invoice_id), &collateral);
+            env.storage()
+                .persistent()
+                .remove(&(symbol_short!("col_clm"), invoice_id));
+            env.events().publish(
+                (EVT, symbol_short!("col_clm")),
+                (invoice_id, collateral.depositor, collateral.amount),
+            );
+        }
+        Ok(())
+    }
+
     pub fn seize_collateral(env: Env, admin: Address, invoice_id: u64) -> Result<(), PoolError> {
         let _ = invoice_id;
         admin.require_auth();
@@ -5572,18 +5642,26 @@ impl FundingPool {
     pub fn set_insurance_contract(
         env: Env,
         admin: Address,
-        insurance_contract: Address,
+        _insurance_contract: Address,
     ) -> Result<(), PoolError> {
         admin.require_auth();
         bump_instance(&env);
         Self::require_not_paused(&env);
         Self::require_admin(&env, &admin)?;
+        Err(PoolError::OperationRequiresProposal)
+    }
+
+    fn execute_set_insurance_contract(
+        env: &Env,
+        admin: &Address,
+        insurance_contract: &Address,
+    ) -> PoolResult<()> {
         env.storage()
             .instance()
-            .set(&INSURANCE_CFG, &insurance_contract);
+            .set(&INSURANCE_CFG, insurance_contract);
         env.events().publish(
-            (symbol_short!("pool"), symbol_short!("cfg_upd")),
-            insurance_contract,
+            (EVT, symbol_short!("set_ins")),
+            (admin.clone(), insurance_contract.clone()),
         );
         Ok(())
     }
@@ -7995,6 +8073,44 @@ impl FundingPool {
             }
             env.storage()
                 .persistent()
+                .remove(&principal_settled_key(invoice_id));
+
+            if let Some(round) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CoFundingRound>(&DataKey::CoFundingRound(invoice_id))
+            {
+                for i in 0..round.participants.len() {
+                    if let Some(participant) = round.participants.get(i) {
+                        env.storage()
+                            .persistent()
+                            .remove(&DataKey::CoFundShare(invoice_id, participant));
+                    }
+                }
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::CoFundingRound(invoice_id));
+
+                let ids: Vec<u64> = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::CoFundingRoundIds)
+                    .unwrap_or(Vec::new(&env));
+                let mut remaining = Vec::new(&env);
+                for i in 0..ids.len() {
+                    if let Some(id) = ids.get(i) {
+                        if id != invoice_id {
+                            remaining.push_back(id);
+                        }
+                    }
+                }
+                env.storage()
+                    .instance()
+                    .set(&DataKey::CoFundingRoundIds, &remaining);
+            }
+
+            env.storage()
+                .persistent()
                 .remove(&DataKey::FundedInvoice(invoice_id));
 
             let mut stats: PoolStorageStats = env
@@ -8821,6 +8937,8 @@ impl FundingPool {
             }
             AdminOperation::RemoveToken(_)
             | AdminOperation::SetRiskContract(_)
+            | AdminOperation::SetSecondaryMarketContract(_)
+            | AdminOperation::SetInsuranceContract(_)
             | AdminOperation::SeizeCollateral(_) => {}
         }
 
@@ -8903,6 +9021,16 @@ impl FundingPool {
             }
             AdminOperation::SetRiskContract(risk_contract) => {
                 Self::execute_set_risk_contract(&env, &admin, &risk_contract)?
+            }
+            AdminOperation::SetSecondaryMarketContract(secondary_market_contract) => {
+                Self::execute_set_secondary_market_contract(
+                    &env,
+                    &admin,
+                    &secondary_market_contract,
+                )?
+            }
+            AdminOperation::SetInsuranceContract(insurance_contract) => {
+                Self::execute_set_insurance_contract(&env, &admin, &insurance_contract)?
             }
             AdminOperation::SeizeCollateral(invoice_id) => {
                 Self::execute_seize_collateral(&env, &admin, invoice_id)?
@@ -8993,15 +9121,27 @@ impl FundingPool {
     pub fn set_secondary_market_contract(
         env: Env,
         admin: Address,
-        secondary_market_contract: Address,
+        _secondary_market_contract: Address,
     ) -> Result<(), PoolError> {
         admin.require_auth();
         bump_instance(&env);
         Self::require_not_paused(&env);
         Self::require_admin(&env, &admin)?;
+        Err(PoolError::OperationRequiresProposal)
+    }
+
+    fn execute_set_secondary_market_contract(
+        env: &Env,
+        admin: &Address,
+        secondary_market_contract: &Address,
+    ) -> PoolResult<()> {
         env.storage()
             .instance()
-            .set(&SECONDARY_MARKET_CONTRACT, &secondary_market_contract);
+            .set(&SECONDARY_MARKET_CONTRACT, secondary_market_contract);
+        env.events().publish(
+            (EVT, symbol_short!("set_mkt")),
+            (admin.clone(), secondary_market_contract.clone()),
+        );
         Ok(())
     }
 

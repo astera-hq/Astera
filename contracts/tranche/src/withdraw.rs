@@ -22,7 +22,16 @@ pub fn withdraw(env: &Env, investor: Address, token: Address, tranche: TrancheCl
 
     let key = DataKey::Investor(investor.clone(), token.clone(), tranche);
 
-    let mut position: InvestorPosition = env.storage().instance().get(&key).unwrap_or_default();
+    let mut position: InvestorPosition = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_default();
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
+    }
 
     if position.deposited < amount {
         panic_with_error!(env, TrancheError::InsufficientBalance);
@@ -86,7 +95,10 @@ pub fn withdraw(env: &Env, investor: Address, token: Address, tranche: TrancheCl
     let token_client = token::Client::new(env, &token);
     token_client.transfer(&env.current_contract_address(), &investor, &amount);
 
-    env.storage().instance().set(&key, &position);
+    env.storage().persistent().set(&key, &position);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, crate::PERSISTENT_TTL_THRESHOLD, crate::PERSISTENT_BUMP_AMOUNT);
     env.storage()
         .instance()
         .set(&DataKey::Pool(token.clone()), &pool);
