@@ -9,6 +9,7 @@ export { TrancheClient } from './clients/tranche';
 export type { TrancheInvestorPosition } from './clients/tranche';
 export { AccessControlClient } from './clients/access_control';
 export { AuctionClient } from './clients/auction';
+export type { InvoiceAuction } from './clients/auction';
 export { InsuranceClient } from './clients/insurance';
 export { GovernanceClient } from './clients/governance';
 export { ReferralClient } from './clients/referral';
