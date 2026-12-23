@@ -5,7 +5,6 @@
  *   cd indexer && ts-node src/reorg.test.ts
  */
 import assert from 'node:assert';
-import { test } from 'node:test';
 import { initDb } from './db';
 import {
   detectReorg,

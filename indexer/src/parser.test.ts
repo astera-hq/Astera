@@ -3,8 +3,8 @@ import { parseEvents } from './parser';
 
 const TEST_ADDRESS = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFXYCZTM6WPIXY6OROLET';
 
-function runTests() {
-  console.log('[indexer parser test] Running tests...');
+describe('parseEvents', () => {
+  it('parses migration, object-shaped, tuple-shaped, and secondary market events', () => {
 
   // Test 1: single-topic migration event
   const records1 = [
@@ -130,8 +130,5 @@ function runTests() {
   assert.strictEqual(events5.length, 2);
   assert.strictEqual(events5[0].contractType, 'pool');
   assert.strictEqual(events5[1].contractType, 'pool');
-
-  console.log('[indexer parser test] All parser tests passed!');
-}
-
-runTests();
+  });
+});

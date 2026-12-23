@@ -34,9 +34,9 @@ function evt(
   };
 }
 
-async function run() {
-  console.log('[indexer tranche/listings test] Running tests...');
-  const now = Date.parse('2026-08-21T00:00:00Z');
+describe('tranche-listings', () => {
+  it('tracks open listings and computes trailing tranche realized APY', async () => {
+    const now = Date.parse('2026-08-21T00:00:00Z');
 
   // ── Open listings ─────────────────────────────────────────────────────────
   {
@@ -99,11 +99,5 @@ async function run() {
       junior: { realizedApyPct: 0, sampleSize: 0 },
     }, 'empty database reports zero APY');
   }
-
-  console.log('[indexer tranche/listings test] All tests passed.');
-}
-
-run().catch((err) => {
-  console.error(err);
-  process.exit(1);
+  });
 });

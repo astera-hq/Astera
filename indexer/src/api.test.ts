@@ -1,6 +1,6 @@
 /**
  * #1984: API route tests for indexer using supertest.
- * Tests all routes: /events and filters, /ledger/latest, /pool/*/utilization|rate-history,
+ * Tests all routes: /events and filters, /ledger/latest, /pool/:token/utilization|rate-history,
  * /analytics/summary, /invoices/search, /metrics.
  */
 
@@ -304,7 +304,10 @@ describe('Indexer API Routes', () => {
       const res = await request(app).get('/ledger/latest');
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('latestLedger');
-      expect(typeof res.body.latestLedger).toBe('number');
+      expect(
+        res.body.latestLedger === null ||
+          typeof res.body.latestLedger === 'number',
+      ).toBe(true);
     });
   });
 

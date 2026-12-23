@@ -41,45 +41,40 @@ function createdEvent(
   };
 }
 
-async function main() {
-  console.log('[indexer db test] Running sme_risk_signals tests...');
+const describeIfPg = process.env.DATABASE_URL ? describe : describe.skip;
 
-  const pool = createPool();
-  try {
-    // SME_A: 8000 to one debtor, 2000 to another — concentrated.
-    // SME_B: 5000/5000 split across two debtors — diversified.
-    await storeEvents(pool, [
-      createdEvent(900001, SME_A, 8000, 'db-test-debtor-1', 900001),
-      createdEvent(900002, SME_A, 2000, 'db-test-debtor-2', 900002),
-      createdEvent(900003, SME_B, 5000, 'db-test-debtor-3', 900003),
-      createdEvent(900004, SME_B, 5000, 'db-test-debtor-4', 900004),
-    ]);
+describeIfPg('sme_risk_signals integration (Postgres)', () => {
+  it('computes and idempotently recomputes debtor concentration and total volume', async () => {
+    const pool = createPool();
+    try {
+      // SME_A: 8000 to one debtor, 2000 to another — concentrated.
+      // SME_B: 5000/5000 split across two debtors — diversified.
+      await storeEvents(pool, [
+        createdEvent(900001, SME_A, 8000, 'db-test-debtor-1', 900001),
+        createdEvent(900002, SME_A, 2000, 'db-test-debtor-2', 900002),
+        createdEvent(900003, SME_B, 5000, 'db-test-debtor-3', 900003),
+        createdEvent(900004, SME_B, 5000, 'db-test-debtor-4', 900004),
+      ]);
 
-    await recomputeSmeRiskSignals(pool, '2026-08-21T00:00:00Z');
+      await recomputeSmeRiskSignals(pool, '2026-08-21T00:00:00Z');
 
-    const rowA = (await getSmeRiskSignals(pool, SME_A))[0];
-    assert.ok(rowA, 'expected a risk-signal row for SME_A');
-    assert.strictEqual(rowA.debtorConcentrationBps, 8000, 'debtor-1 is 80% of SME_A volume');
-    assert.strictEqual(rowA.totalVolume, 10000n);
+      const rowA = (await getSmeRiskSignals(pool, SME_A))[0];
+      assert.ok(rowA, 'expected a risk-signal row for SME_A');
+      assert.strictEqual(rowA.debtorConcentrationBps, 8000, 'debtor-1 is 80% of SME_A volume');
+      assert.strictEqual(rowA.totalVolume, 10000n);
 
-    const rowB = (await getSmeRiskSignals(pool, SME_B))[0];
-    assert.ok(rowB, 'expected a risk-signal row for SME_B');
-    assert.strictEqual(rowB.debtorConcentrationBps, 5000, 'no single debtor exceeds 50% for SME_B');
+      const rowB = (await getSmeRiskSignals(pool, SME_B))[0];
+      assert.ok(rowB, 'expected a risk-signal row for SME_B');
+      assert.strictEqual(rowB.debtorConcentrationBps, 5000, 'no single debtor exceeds 50% for SME_B');
 
-    // Idempotent: recomputing again from the same event stream must not change results.
-    await recomputeSmeRiskSignals(pool, '2026-08-21T00:05:00Z');
-    const rowAAgain = (await getSmeRiskSignals(pool, SME_A))[0];
-    assert.strictEqual(rowAAgain.debtorConcentrationBps, rowA.debtorConcentrationBps);
-
-    console.log('[indexer db test] All sme_risk_signals tests passed!');
-  } finally {
-    await pool.query("DELETE FROM sme_risk_signals WHERE sme IN ($1, $2)", [SME_A, SME_B]);
-    await pool.query("DELETE FROM events WHERE id LIKE 'db-test-evt-%'");
-    await pool.end();
-  }
-}
-
-main().catch((err) => {
-  console.error('[indexer db test] FAILED:', err);
-  process.exit(1);
+      // Idempotent: recomputing again from the same event stream must not change results.
+      await recomputeSmeRiskSignals(pool, '2026-08-21T00:05:00Z');
+      const rowAAgain = (await getSmeRiskSignals(pool, SME_A))[0];
+      assert.strictEqual(rowAAgain.debtorConcentrationBps, rowA.debtorConcentrationBps);
+    } finally {
+      await pool.query("DELETE FROM sme_risk_signals WHERE sme IN ($1, $2)", [SME_A, SME_B]);
+      await pool.query("DELETE FROM events WHERE id LIKE 'db-test-evt-%'");
+      await pool.end();
+    }
+  });
 });
