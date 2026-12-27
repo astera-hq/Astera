@@ -1,230 +1,339 @@
 /**
- * SQLite database for storing indexed Soroban events.
+ * PostgreSQL database access layer for storing and querying indexed Soroban events.
+ *
+ * Replaces the legacy SQLite code path so `index.ts`, `db.ts`, `api.ts`,
+ * `reorg.ts`, and `backfill.ts` all share one Postgres `pg.Pool` backed by
+ * `DATABASE_URL` and the SQL migrations in `indexer/migrations/` (#1872).
  */
 
-import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Pool, PoolClient } from 'pg';
 import { IndexedEvent } from './parser';
-import { Pool } from 'pg';
 
-export function initDb(dbPath: string): Database.Database {
-  const db = new Database(dbPath);
+export type Queryable = Pick<Pool, 'query'>;
 
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS events (
-      id TEXT PRIMARY KEY,
-      contract_id TEXT NOT NULL,
-      event_type TEXT NOT NULL,
-      topic TEXT NOT NULL,
-      value TEXT,
-      ledger_sequence INTEGER NOT NULL,
-      ledger_close_at TEXT NOT NULL,
-      tx_hash TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_events_contract
-      ON events(contract_id);
-    CREATE INDEX IF NOT EXISTS idx_events_type
-      ON events(event_type);
-    CREATE INDEX IF NOT EXISTS idx_events_ledger
-      ON events(ledger_sequence);
-
-    CREATE TABLE IF NOT EXISTS pool_history (
-      token TEXT NOT NULL,
-      snapshot_date TEXT NOT NULL,
-      deposited REAL NOT NULL DEFAULT 0,
-      deployed REAL NOT NULL DEFAULT 0,
-      utilization REAL NOT NULL DEFAULT 0,
-      default_rate REAL NOT NULL DEFAULT 0,
-      PRIMARY KEY (token, snapshot_date)
-    );
-
-    CREATE TABLE IF NOT EXISTS analytics_summary (
-      snapshot_date TEXT PRIMARY KEY,
-      tvl REAL NOT NULL DEFAULT 0,
-      volume REAL NOT NULL DEFAULT 0,
-      default_rate REAL NOT NULL DEFAULT 0,
-      active_invoices INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS invoices (
-      id TEXT PRIMARY KEY,
-      owner TEXT NOT NULL DEFAULT '',
-      debtor TEXT NOT NULL DEFAULT '',
-      amount TEXT NOT NULL DEFAULT '0',
-      status TEXT NOT NULL DEFAULT 'Pending',
-      due_date INTEGER,
-      updated_ledger INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_invoices_owner ON invoices(owner);
-    CREATE INDEX IF NOT EXISTS idx_invoices_debtors ON invoices(debtor);
-    CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
-    CREATE INDEX IF NOT EXISTS idx_invoices_due_date ON invoices(due_date);
-    CREATE INDEX IF NOT EXISTS idx_invoices_updated_ledger ON invoices(updated_ledger);
-  `);
-
-  return db;
+export function createPool(connectionString?: string): Pool {
+  const url = connectionString ?? process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error('DATABASE_URL is required to connect the indexer to PostgreSQL');
+  }
+  return new Pool({ connectionString: url });
 }
 
-export async function storeEvents(db: Database.Database | Pool, events: IndexedEvent[]): Promise<void> {
-  if ('query' in db) {
-    for (const event of events) {
-      await db.query(`
-        INSERT INTO events
-          (id, contract_id, contract_type, event_type, topic, value, actor_address, ledger_sequence, ledger_close_at, tx_hash, created_at)
-        VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11)
-        ON CONFLICT (id) DO NOTHING
-      `, [event.id, event.contractId, event.contractType, event.eventType, JSON.stringify(event.topic), event.value === null ? null : JSON.stringify(event.value), event.actor, event.ledgerSequence, event.ledgerCloseAt, event.txHash, event.createdAt]);
-    }
-    return;
+export function redactDatabaseUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return '<invalid DATABASE_URL>';
+  }
+}
+
+/**
+ * Applies every migration file in `indexer/migrations/` in filename order,
+ * tracking applied migrations in `schema_migrations`. Safe to run on every startup.
+ */
+export async function runMigrations(
+  pool: Pool,
+  migrationsDir: string = path.resolve(__dirname, '../migrations'),
+): Promise<string[]> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `);
+
+  if (!fs.existsSync(migrationsDir)) {
+    return [];
   }
 
-  if (events.length === 0) return;
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.js'))
+    .sort();
 
-  const stmt = db.prepare(`
-    INSERT OR IGNORE INTO events
-      (id, contract_id, event_type, topic, value, ledger_sequence, ledger_close_at, tx_hash, created_at)
-    VALUES
-      (@id, @contractId, @eventType, @topic, @value, @ledgerSequence, @ledgerCloseAt, @txHash, @createdAt)
-  `);
+  const existingResult = await pool.query<{ name: string }>(
+    'SELECT name FROM schema_migrations',
+  );
+  const applied = new Set(existingResult.rows.map((r) => r.name));
+  const newlyApplied: string[] = [];
 
-  const insertMany = db.transaction((events: IndexedEvent[]) => {
-    for (const event of events) {
-      stmt.run({
-        id: event.id,
-        contractId: event.contractId,
-        eventType: event.eventType,
-        topic: JSON.stringify(event.topic),
-        value: JSON.stringify(event.value),
-        ledgerSequence: event.ledgerSequence,
-        ledgerCloseAt: event.ledgerCloseAt,
-        txHash: event.txHash,
-        createdAt: event.createdAt,
-      });
-      updateInvoiceFromEvent(db, event);
+  for (const file of files) {
+    if (applied.has(file)) continue;
+    const fullPath = path.join(migrationsDir, file);
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const migration = require(fullPath) as {
+      up?: (pgm: { sql: (query: string) => void }) => void;
+    };
+    if (typeof migration.up !== 'function') continue;
+
+    const statements: string[] = [];
+    migration.up({
+      sql: (query: string) => {
+        if (query && query.trim().length > 0) {
+          statements.push(query);
+        }
+      },
+    });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const sql of statements) {
+        await client.query(sql);
+      }
+      await client.query('INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING', [
+        file,
+      ]);
+      await client.query('COMMIT');
+      newlyApplied.push(file);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
     }
-  });
+  }
 
-  insertMany(events);
+  return newlyApplied;
 }
 
-export function getEvents(
-  db: Database.Database,
+/**
+ * Creates a Postgres pool from `connectionString` (or `DATABASE_URL`) and
+ * ensures all SQL migrations are applied.
+ */
+export async function initDb(connectionString?: string): Promise<Pool> {
+  const pool = createPool(connectionString);
+  await runMigrations(pool);
+  return pool;
+}
+
+function parseJsonColumn(raw: unknown): any {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function parseEventValue(raw: unknown): any[] {
+  const parsed = parseJsonColumn(raw);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+export async function storeEvents(pool: Pool, events: IndexedEvent[]): Promise<void> {
+  if (events.length === 0) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const event of events) {
+      await client.query(
+        `
+        INSERT INTO events
+          (id, contract_id, contract_type, event_type, topic, value, actor_address, ledger_sequence, ledger_close_at, tx_hash, created_at)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11)
+        ON CONFLICT (id) DO NOTHING
+        `,
+        [
+          event.id,
+          event.contractId,
+          event.contractType,
+          event.eventType,
+          JSON.stringify(event.topic),
+          event.value === null ? null : JSON.stringify(event.value),
+          event.actor,
+          event.ledgerSequence,
+          event.ledgerCloseAt,
+          event.txHash,
+          event.createdAt,
+        ],
+      );
+      await updateInvoiceFromEvent(client, event);
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function getEvents(
+  pool: Queryable,
   options: {
     contractId?: string;
     eventType?: string;
     limit?: number;
     offset?: number;
-  } = {}
-): IndexedEvent[] {
+  } = {},
+): Promise<IndexedEvent[]> {
   const { contractId, eventType, limit = 50, offset = 0 } = options;
+  if (!Number.isInteger(limit) || limit < 0 || !Number.isInteger(offset) || offset < 0) {
+    throw new Error('Invalid pagination parameters: limit and offset must be non-negative integers');
+  }
 
   let query = 'SELECT * FROM events WHERE 1=1';
   const params: any[] = [];
 
   if (contractId) {
-    query += ' AND contract_id = ?';
     params.push(contractId);
+    query += ` AND contract_id = $${params.length}`;
   }
 
   if (eventType) {
-    query += ' AND event_type = ?';
     params.push(eventType);
+    query += ` AND event_type = $${params.length}`;
   }
 
-  query += ' ORDER BY ledger_sequence DESC LIMIT ? OFFSET ?';
   params.push(limit, offset);
+  query += ` ORDER BY ledger_sequence DESC LIMIT $${params.length - 1} OFFSET $${params.length}`;
 
-  const rows = db.prepare(query).all(...params) as any[];
+  const result = await pool.query(query, params);
 
-  return rows.map((row) => {
-    const value = row.value ? JSON.parse(row.value) : null;
-    const topic = JSON.parse(row.topic) as string[];
-    const eventType = row.event_type as string;
-    const contractType = topic?.[0]?.toLowerCase() === 'invoice'
-      ? 'invoice'
-      : (topic?.[0]?.toLowerCase() as any) || 'unknown';
+  return result.rows.map((row: any) => {
+    const value = parseJsonColumn(row.value);
+    const topic = (parseJsonColumn(row.topic) ?? []) as string[];
+    const evType = row.event_type as string;
+    const contractType =
+      row.contract_type ||
+      (topic?.[0]?.toLowerCase() === 'invoice'
+        ? 'invoice'
+        : (topic?.[0]?.toLowerCase() as any) || 'unknown');
     return {
       id: row.id,
       contractId: row.contract_id,
       contractType,
-      eventType,
+      eventType: evType,
       topic,
       value,
-      actor: null,
-      ledgerSequence: row.ledger_sequence,
-      ledgerCloseAt: row.ledger_close_at,
+      actor: row.actor_address ?? null,
+      ledgerSequence: Number(row.ledger_sequence),
+      ledgerCloseAt:
+        row.ledger_close_at instanceof Date
+          ? row.ledger_close_at.toISOString()
+          : String(row.ledger_close_at),
       txHash: row.tx_hash,
-      createdAt: row.created_at,
+      createdAt:
+        row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at),
     };
   });
 }
 
-export function getLatestLedger(db: Database.Database): string | null {
-  const row = db.prepare('SELECT ledger_sequence FROM events ORDER BY ledger_sequence DESC LIMIT 1').get() as
-    | { ledger_sequence: number }
-    | undefined;
-
-  return row ? row.ledger_sequence.toString() : null;
+export async function getLatestLedger(pool: Queryable): Promise<string | null> {
+  const result = await pool.query<{ ledger_sequence: string | number }>(
+    'SELECT ledger_sequence FROM events ORDER BY ledger_sequence DESC LIMIT 1',
+  );
+  const row = result.rows[0];
+  return row ? String(row.ledger_sequence) : null;
 }
 
-export function upsertPoolHistory(
-  db: Database.Database,
+export async function getEventCount(pool: Queryable): Promise<number> {
+  const result = await pool.query<{ count: string | number }>(
+    'SELECT COUNT(*) AS count FROM events',
+  );
+  return Number(result.rows[0]?.count ?? 0);
+}
+
+export async function upsertPoolHistory(
+  pool: Queryable,
   token: string,
   snapshot: { deposited: number; deployed: number; utilization: number; defaultRate: number },
-): void {
+): Promise<void> {
   const date = new Date().toISOString().slice(0, 10);
-  db.prepare(`
+  await pool.query(
+    `
     INSERT INTO pool_history (token, snapshot_date, deposited, deployed, utilization, default_rate)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(token, snapshot_date) DO UPDATE SET
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (token, snapshot_date) DO UPDATE SET
       deposited = excluded.deposited,
       deployed = excluded.deployed,
       utilization = excluded.utilization,
       default_rate = excluded.default_rate
-  `).run(token, date, snapshot.deposited, snapshot.deployed, snapshot.utilization, snapshot.defaultRate);
+    `,
+    [token, date, snapshot.deposited, snapshot.deployed, snapshot.utilization, snapshot.defaultRate],
+  );
 }
 
-export function getPoolHistory(db: Database.Database, token: string, limit = 90): any[] {
-  const safeLimit = Math.max(1, Math.min(limit, 365));
-  return db.prepare(`
-    SELECT snapshot_date AS time, deposited, deployed, utilization, default_rate AS defaultRate
+export async function getPoolHistory(
+  pool: Queryable,
+  token: string,
+  limit = 90,
+): Promise<Array<{ time: string; deposited: number; deployed: number; utilization: number; defaultRate: number }>> {
+  const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 90, 365));
+  const result = await pool.query(
+    `
+    SELECT snapshot_date AS time, deposited, deployed, utilization, default_rate AS "defaultRate"
     FROM pool_history
-    WHERE token = ?
+    WHERE token = $1
     ORDER BY snapshot_date DESC
-    LIMIT ?
-  `).all(token, safeLimit).reverse();
+    LIMIT $2
+    `,
+    [token, safeLimit],
+  );
+  return result.rows
+    .map((row: any) => ({
+      time: String(row.time),
+      deposited: Number(row.deposited),
+      deployed: Number(row.deployed),
+      utilization: Number(row.utilization),
+      defaultRate: Number(row.defaultRate ?? row.default_rate ?? 0),
+    }))
+    .reverse();
 }
 
-export function upsertAnalyticsSummary(
-  db: Database.Database,
+export async function upsertAnalyticsSummary(
+  pool: Queryable,
   snapshot: { tvl: number; volume: number; defaultRate: number; activeInvoices: number },
-): void {
+): Promise<void> {
   const date = new Date().toISOString().slice(0, 10);
-  db.prepare(`
+  await pool.query(
+    `
     INSERT INTO analytics_summary (snapshot_date, tvl, volume, default_rate, active_invoices)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(snapshot_date) DO UPDATE SET
+    VALUES ($1, $2, $3, $4, $5)
+    ON CONFLICT (snapshot_date) DO UPDATE SET
       tvl = excluded.tvl,
       volume = excluded.volume,
       default_rate = excluded.default_rate,
       active_invoices = excluded.active_invoices
-  `).run(date, snapshot.tvl, snapshot.volume, snapshot.defaultRate, snapshot.activeInvoices);
+    `,
+    [date, snapshot.tvl, snapshot.volume, snapshot.defaultRate, snapshot.activeInvoices],
+  );
 }
 
-export function getAnalyticsSummary(db: Database.Database, limit = 90): any[] {
-  const safeLimit = Math.max(1, Math.min(limit, 365));
-  return db.prepare(`
-    SELECT snapshot_date AS time, tvl, volume, default_rate AS defaultRate,
-           active_invoices AS activeInvoices
+export async function getAnalyticsSummary(
+  pool: Queryable,
+  limit = 90,
+): Promise<Array<{ time: string; tvl: number; volume: number; defaultRate: number; activeInvoices: number }>> {
+  const safeLimit = Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 90, 365));
+  const result = await pool.query(
+    `
+    SELECT snapshot_date AS time, tvl, volume, default_rate AS "defaultRate",
+           active_invoices AS "activeInvoices"
     FROM analytics_summary
     ORDER BY snapshot_date DESC
-    LIMIT ?
-  `).all(safeLimit).reverse();
+    LIMIT $1
+    `,
+    [safeLimit],
+  );
+  return result.rows
+    .map((row: any) => ({
+      time: String(row.time),
+      tvl: Number(row.tvl),
+      volume: Number(row.volume),
+      defaultRate: Number(row.defaultRate ?? row.default_rate ?? 0),
+      activeInvoices: Number(row.activeInvoices ?? row.active_invoices ?? 0),
+    }))
+    .reverse();
 }
 
 export interface IndexedInvoice {
@@ -249,31 +358,44 @@ function valueAt(value: any, arrayIndex: number, objectKeys: string[]): any {
 
 function invoiceStatus(eventType: string): string | null {
   switch (eventType.toLowerCase()) {
-    case 'created': return 'Pending';
-    case 'awaitingverification': return 'AwaitingVerification';
-    case 'verified': return 'Verified';
-    case 'disputed': return 'Disputed';
-    case 'funded': return 'Funded';
-    case 'paid': return 'Paid';
+    case 'created':
+      return 'Pending';
+    case 'awaitingverification':
+      return 'AwaitingVerification';
+    case 'verified':
+      return 'Verified';
+    case 'disputed':
+      return 'Disputed';
+    case 'funded':
+      return 'Funded';
+    case 'paid':
+      return 'Paid';
     case 'default':
-    case 'defaulted': return 'Defaulted';
+    case 'defaulted':
+      return 'Defaulted';
     case 'cancelled':
-    case 'canceled': return 'Cancelled';
-    case 'expired': return 'Expired';
-    default: return null;
+    case 'canceled':
+      return 'Cancelled';
+    case 'expired':
+      return 'Expired';
+    default:
+      return null;
   }
 }
 
 function scalarToString(value: any): string {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? String(value) : String(value);
+  if (typeof value === 'number') return String(value);
   if (typeof value === 'bigint') return String(value);
-  if (typeof value === 'object' && value !== null) return String(value);
+  if (typeof value === 'object') return String(value);
   return '';
 }
 
-export function updateInvoiceFromEvent(db: Database.Database, event: IndexedEvent): void {
+export async function updateInvoiceFromEvent(
+  db: Pool | PoolClient | Queryable,
+  event: IndexedEvent,
+): Promise<void> {
   if (event.contractType !== 'invoice') return;
 
   const idValue = valueAt(event.value, 0, ['id', 'invoiceId', 'invoice_id']);
@@ -288,72 +410,77 @@ export function updateInvoiceFromEvent(db: Database.Database, event: IndexedEven
   const status = invoiceStatus(event.eventType);
 
   if (event.eventType.toLowerCase() === 'created') {
-    db.prepare(`
+    await db.query(
+      `
       INSERT INTO invoices (id, owner, debtor, amount, status, due_date, updated_ledger)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE invoices.owner END,
-        debtor = CASE WHEN excluded.debtor != '' THEN excluded.debtor ELSE invoices.debtor END,
-        amount = CASE WHEN excluded.amount != '' THEN excluded.amount ELSE invoices.amount END,
+      VALUES ($1, $2, $3, $4::numeric, $5, $6, $7)
+      ON CONFLICT (id) DO UPDATE SET
+        owner = CASE WHEN excluded.owner <> '' THEN excluded.owner ELSE invoices.owner END,
+        debtor = CASE WHEN excluded.debtor <> '' THEN excluded.debtor ELSE invoices.debtor END,
+        amount = CASE WHEN excluded.amount <> 0 THEN excluded.amount ELSE invoices.amount END,
         status = excluded.status,
         due_date = CASE WHEN excluded.due_date IS NOT NULL THEN excluded.due_date ELSE invoices.due_date END,
         updated_ledger = excluded.updated_ledger
-    `).run(id, owner, debtor, amount || '0', status || 'Pending', dueDate, event.ledgerSequence);
+      `,
+      [id, owner, debtor, amount || '0', status || 'Pending', dueDate, event.ledgerSequence],
+    );
   } else if (status) {
-    db.prepare(`
+    await db.query(
+      `
       INSERT INTO invoices (id, owner, debtor, amount, status, due_date, updated_ledger)
-      VALUES (?, ?, ?, '0', ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      VALUES ($1, $2, $3, 0, $4, $5, $6)
+      ON CONFLICT (id) DO UPDATE SET
         status = excluded.status,
         due_date = CASE WHEN excluded.due_date IS NOT NULL THEN excluded.due_date ELSE invoices.due_date END,
         updated_ledger = excluded.updated_ledger
-    `).run(id, owner, debtor, status, dueDate, event.ledgerSequence);
+      `,
+      [id, owner, debtor, status, dueDate, event.ledgerSequence],
+    );
   }
 }
 
-export function searchInvoices(
-  db: Database.Database,
+export async function searchInvoices(
+  pool: Queryable,
   query: string,
   options: { status?: string; limit?: number; offset?: number } = {},
-): IndexedInvoice[] {
+): Promise<IndexedInvoice[]> {
   const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
   const offset = Math.max(0, options.offset ?? 0);
   const term = query.trim();
 
-  let sql = 'SELECT id, owner, debtor, amount, status, due_date, updated_ledger FROM invoices WHERE 1 = 1';
+  let sql =
+    'SELECT id, owner, debtor, amount, status, due_date, updated_ledger FROM invoices WHERE 1 = 1';
   const params: any[] = [];
 
   if (term) {
-    sql += ' AND (LOWER(owner) LIKE ? OR LOWER(debtor) LIKE ? OR LOWER(id) LIKE ?)';
     const pattern = `%${term.toLowerCase().replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-    params.push(pattern, pattern, pattern);
+    params.push(pattern);
+    const p = `$${params.length}`;
+    sql += ` AND (LOWER(owner) LIKE ${p} ESCAPE '\\' OR LOWER(debtor) LIKE ${p} ESCAPE '\\' OR LOWER(id) LIKE ${p} ESCAPE '\\')`;
   }
   if (options.status) {
-    sql += ' AND LOWER(status) = LOWER(?)';
     params.push(options.status);
+    sql += ` AND LOWER(status) = LOWER($${params.length})`;
   }
 
-  sql += ' ORDER BY updated_ledger DESC, id ASC LIMIT ? OFFSET ?';
   params.push(limit, offset);
+  sql += ` ORDER BY updated_ledger DESC, id ASC LIMIT $${params.length - 1} OFFSET $${params.length}`;
 
-  const rows = db.prepare(sql).all(...params) as any[];
-  return rows.map((row) => ({
-    id: row.id,
-    owner: row.owner,
-    debtor: row.debtor,
-    amount: row.amount,
-    status: row.status,
-    dueDate: row.due_date,
-    updatedLedger: row.updated_ledger,
+  const result = await pool.query(sql, params);
+  return result.rows.map((row: any) => ({
+    id: String(row.id),
+    owner: String(row.owner),
+    debtor: String(row.debtor),
+    amount: String(row.amount),
+    status: String(row.status),
+    dueDate: row.due_date === null || row.due_date === undefined ? null : Number(row.due_date),
+    updatedLedger: Number(row.updated_ledger),
   }));
 }
 
-export function createPool(): Pool {
-  return new Pool({ connectionString: process.env.DATABASE_URL });
-}
-
-export async function recomputeSmeRiskSignals(pool: Pool, updatedAt: string): Promise<void> {
-  await pool.query(`
+export async function recomputeSmeRiskSignals(pool: Queryable, updatedAt: string): Promise<void> {
+  await pool.query(
+    `
     WITH created AS (
       SELECT
         COALESCE(actor_address, value->>1, '') AS sme,
@@ -384,20 +511,30 @@ export async function recomputeSmeRiskSignals(pool: Pool, updatedAt: string): Pr
       invoice_size_risk_bps = excluded.invoice_size_risk_bps,
       total_volume = excluded.total_volume,
       updated_at = excluded.updated_at
-  `, [updatedAt]);
+    `,
+    [updatedAt],
+  );
 }
 
-export async function getSmeRiskSignals(pool: Pool, sme: string): Promise<Array<{
-  sme: string;
-  debtorConcentrationBps: number;
-  invoiceSizeRiskBps: number;
-  totalVolume: bigint;
-}>> {
-  const result = await pool.query(`
+export async function getSmeRiskSignals(
+  pool: Queryable,
+  sme: string,
+): Promise<
+  Array<{
+    sme: string;
+    debtorConcentrationBps: number;
+    invoiceSizeRiskBps: number;
+    totalVolume: bigint;
+  }>
+> {
+  const result = await pool.query(
+    `
     SELECT sme, debtor_concentration_bps, invoice_size_risk_bps, total_volume
     FROM sme_risk_signals WHERE sme = $1
-  `, [sme]);
-  return result.rows.map((row) => ({
+    `,
+    [sme],
+  );
+  return result.rows.map((row: any) => ({
     sme: row.sme,
     debtorConcentrationBps: Number(row.debtor_concentration_bps),
     invoiceSizeRiskBps: Number(row.invoice_size_risk_bps),
@@ -410,15 +547,17 @@ export async function getSmeRiskSignals(pool: Pool, sme: string): Promise<Array<
  * events in ledger order (#1957). A listing is open after its lst_open and is
  * removed by a later lst_cncl or lst_buy for the same listing id.
  */
-export function getOpenListingIds(db: Database.Database): number[] {
-  const rows = db.prepare(`
+export async function getOpenListingIds(pool: Queryable): Promise<number[]> {
+  const result = await pool.query<{ event_type: string; value: unknown }>(
+    `
     SELECT event_type, value FROM events
     WHERE event_type IN ('lst_open', 'lst_cncl', 'lst_buy')
     ORDER BY ledger_sequence ASC, id ASC
-  `).all() as Array<{ event_type: string; value: string | null }>;
+    `,
+  );
 
   const open = new Set<number>();
-  for (const row of rows) {
+  for (const row of result.rows) {
     const listingId = Number(parseEventValue(row.value)[0]);
     if (!Number.isFinite(listingId)) continue;
     if (row.event_type === 'lst_open') {
@@ -439,25 +578,23 @@ const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 
 /**
  * Realized APY per tranche for a token over the trailing 365 days (#1957).
- *
- * `fund` events record the senior and junior capital deployed into an invoice,
- * and `repay` events record what each tranche received back through the
- * waterfall. For every repaid invoice, a tranche's profit is returned minus
- * deployed, and its capital-days is deployed times days held. The APY is
- * total profit divided by total capital-days, annualized and expressed as a
- * percentage. Invoices with no matching fund event, or with a zero hold time,
- * are skipped.
  */
-export function getTrancheRealizedApy(
-  db: Database.Database,
+export async function getTrancheRealizedApy(
+  pool: Queryable,
   token: string,
   nowMs: number = Date.now(),
-): { senior: TrancheApyBreakdown; junior: TrancheApyBreakdown } {
-  const rows = db.prepare(`
+): Promise<{ senior: TrancheApyBreakdown; junior: TrancheApyBreakdown }> {
+  const result = await pool.query<{
+    event_type: string;
+    value: unknown;
+    ledger_close_at: string | Date;
+  }>(
+    `
     SELECT event_type, value, ledger_close_at FROM events
-    WHERE event_type IN ('fund', 'repay') AND topic LIKE '["tranche"%'
+    WHERE event_type IN ('fund', 'repay') AND LOWER(topic->>0) = 'tranche'
     ORDER BY ledger_sequence ASC, id ASC
-  `).all() as Array<{ event_type: string; value: string | null; ledger_close_at: string }>;
+    `,
+  );
 
   type Funding = { atMs: number; senior: number; junior: number };
   const fundings = new Map<string, Funding>();
@@ -466,11 +603,15 @@ export function getTrancheRealizedApy(
     junior: { profit: 0, capitalDays: 0, sampleSize: 0 },
   };
 
-  for (const row of rows) {
+  for (const row of result.rows) {
     const [invoiceId, rowToken, seniorAmt, juniorAmt] = parseEventValue(row.value);
     if (rowToken !== token) continue;
     const key = String(Number(invoiceId));
-    const atMs = Date.parse(row.ledger_close_at);
+    const closeAtStr =
+      row.ledger_close_at instanceof Date
+        ? row.ledger_close_at.toISOString()
+        : String(row.ledger_close_at);
+    const atMs = Date.parse(closeAtStr);
     if (!Number.isFinite(atMs)) continue;
 
     if (row.event_type === 'fund') {
@@ -498,19 +639,13 @@ export function getTrancheRealizedApy(
     }
   }
 
-  const toApy = (t: { profit: number; capitalDays: number; sampleSize: number }): TrancheApyBreakdown => ({
+  const toApy = (t: {
+    profit: number;
+    capitalDays: number;
+    sampleSize: number;
+  }): TrancheApyBreakdown => ({
     realizedApyPct: t.capitalDays > 0 ? (t.profit / t.capitalDays) * 365 * 100 : 0,
     sampleSize: t.sampleSize,
   });
   return { senior: toApy(acc.senior), junior: toApy(acc.junior) };
-}
-
-function parseEventValue(raw: string | null): any[] {
-  if (raw == null) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
