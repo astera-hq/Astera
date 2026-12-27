@@ -1,8 +1,72 @@
+import crypto from 'node:crypto';
 import { Keypair, TransactionBuilder } from '@stellar/stellar-sdk';
 import { AsteraClient, OracleRegistryErrors } from 'astera-sdk';
 import { OracleConfig } from './types';
 import { retryWithBackoff } from './retry';
 import { ConsensusTracker } from './consensus';
+
+export interface InvoiceDocument {
+  debtor: string;
+  amount: string | number | bigint;
+  [key: string]: unknown;
+}
+
+export interface ExpectedInvoiceFields {
+  debtor?: string;
+  amount?: bigint | number | string;
+}
+
+export interface VerifiedDocumentResult {
+  computedHash: string;
+  document: InvoiceDocument;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const POSITIVE_INT_STRING_RE = /^\d+$/;
+
+function normalizeExpectedHash(expectedHash?: string): string {
+  if (typeof expectedHash !== 'string' || expectedHash.trim().length === 0) {
+    throw new Error('Expected verification_hash is required for verification');
+  }
+  const normalized = expectedHash.trim().toLowerCase().replace(/^0x/, '');
+  if (!SHA256_HEX_RE.test(normalized)) {
+    throw new Error(`Invalid verification_hash format: expected 64-character SHA-256 hex digest`);
+  }
+  return normalized;
+}
+
+function hashesEqual(computedHex: string, expectedHex: string): boolean {
+  const a = Buffer.from(computedHex, 'hex');
+  const b = Buffer.from(expectedHex, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function parsePositiveBigInt(value: unknown, fieldLabel: string): bigint {
+  if (typeof value === 'bigint') {
+    if (value <= 0n) {
+      throw new Error(`Document verification failed: ${fieldLabel} must be positive`);
+    }
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new Error(`Document verification failed: ${fieldLabel} must be a positive integer`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!POSITIVE_INT_STRING_RE.test(trimmed)) {
+      throw new Error(`Document verification failed: ${fieldLabel} must be a positive integer string`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed <= 0n) {
+      throw new Error(`Document verification failed: ${fieldLabel} must be positive`);
+    }
+    return parsed;
+  }
+  throw new Error(`Document verification failed: missing or invalid ${fieldLabel}`);
+}
 
 // The registry surfaces a paused contract as a simulation failure containing
 // `Error(Contract, #<code>)`, where `<code>` is the `ContractPaused` variant
@@ -104,46 +168,51 @@ export class Verifier {
   /**
    * Perform the actual verification work for an invoice.
    * Called by the verification queue with limited concurrency.
+   *
+   * Fails closed: if `metadata_uri` or `verification_hash` is missing, the
+   * document cannot be fetched or parsed, the SHA-256 hash mismatches, or the
+   * document's `debtor` / `amount` fields do not match the on-chain invoice,
+   * the oracle submits a rejecting verdict (`approved: false`).
    */
   private async performVerification(invoiceId: bigint) {
     console.log(`[Verifier] Starting verification for invoice ${invoiceId}...`);
 
     try {
-      // 1. Fetch invoice details (with retry)
+      // 1. Fetch on-chain invoice details (with retry)
       const invoice = await retryWithBackoff(
         () => this.client.invoice.get(invoiceId),
         `invoice.get(${invoiceId})`,
       );
       console.log(`[Verifier] Invoice ${invoiceId} data:`, invoice);
 
-      // 2. Fetch and verify metadata if exists
-      if (invoice.metadata_uri) {
-        console.log(`[Verifier] Downloading document from ${invoice.metadata_uri}... (mock)`);
-
-        // Simulate document verification with possible failure scenarios
-        try {
-          const docVerified = await this.verifyDocument(invoice.metadata_uri, invoice.verification_hash);
-          if (!docVerified) {
-            throw new Error('Document verification failed: hash mismatch');
-          }
-        } catch (docError) {
-          console.error(`[Verifier] Permanent verification failure for invoice ${invoiceId}:`, docError);
-          await this.submitVerdict(invoiceId, false, String(docError), invoice.verification_hash || '');
-          return;
-        }
+      // 2. Fetch, hash-verify, parse, and field-validate the metadata document.
+      // Fail closed on any missing URI/hash, fetch error, parse error, or mismatch.
+      let verified: VerifiedDocumentResult;
+      try {
+        console.log(`[Verifier] Fetching and verifying document from ${invoice.metadata_uri || '<missing>'}...`);
+        verified = await this.verifyDocument(invoice.metadata_uri ?? '', invoice.verification_hash, {
+          debtor: invoice.debtor,
+          amount: invoice.amount,
+        });
+      } catch (docError) {
+        const reason = docError instanceof Error ? docError.message : String(docError);
+        console.error(`[Verifier] Document verification rejected for invoice ${invoiceId}: ${reason}`);
+        await this.submitVerdict(invoiceId, false, reason, invoice.verification_hash || '');
+        return;
       }
 
-      // 3. Mock verification logic: Always verify after a delay in dev mode
-      console.log(`[Verifier] Running verification logic for hash: ${invoice.verification_hash}...`);
-      await new Promise(resolve => setTimeout(resolve, this.config.autoVerifyDelayMs));
+      // Optional configured verification delay before on-chain submission
+      if (this.config.autoVerifyDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.config.autoVerifyDelayMs));
+      }
 
-      // 4. Submit this node's verdict (with retry)
-      console.log(`[Verifier] Submitting verification for invoice ${invoiceId}...`);
+      // 3. Submit approving verdict (with retry)
+      console.log(`[Verifier] Document verified for invoice ${invoiceId}; submitting approval...`);
       await this.submitVerdict(
         invoiceId,
         true,
-        'Auto-verified by Reference Oracle Service',
-        invoice.verification_hash || '',
+        'Document verified: SHA-256 hash, debtor, and amount match on-chain invoice',
+        verified.computedHash,
       );
     } catch (error) {
       console.error(`[Verifier] Failed to verify invoice ${invoiceId}:`, error);
@@ -247,45 +316,112 @@ export class Verifier {
     console.log(`[Verifier] Vote (${approved}) submitted for invoice ${invoiceId}. Tx Hash: ${txHash}`);
   }
 
-  private async verifyDocument(uri: string, expectedHash?: string): Promise<boolean> {
-    if (!uri) {
-      throw new Error('Document URI is empty');
+  /**
+   * Fetches the metadata document behind `uri`, verifies its SHA-256 hash against
+   * `expectedHash`, parses it as JSON, and validates `debtor` and `amount`
+   * against the on-chain invoice fields. Throws on any failure (fail closed).
+   */
+  async verifyDocument(
+    uri: string,
+    expectedHash?: string,
+    expectedInvoice?: ExpectedInvoiceFields,
+  ): Promise<VerifiedDocumentResult> {
+    const trimmedUri = typeof uri === 'string' ? uri.trim() : '';
+    if (!trimmedUri) {
+      throw new Error('Document verification failed: metadata_uri is empty');
     }
 
-    if (!expectedHash) {
-      throw new Error('Expected hash is required for verification');
-    }
+    const normalizedExpectedHash = normalizeExpectedHash(expectedHash);
 
-    try {
-      let content: ArrayBuffer;
-
-      if (uri.startsWith('ipfs://')) {
-        const ipfsHash = uri.replace('ipfs://', '');
-        const ipfsUrl = `https://gateway.pinata.cloud/ipfs/${ipfsHash}`;
-        content = await this.fetchDocumentContent(ipfsUrl);
-      } else if (uri.startsWith('ar://')) {
-        const arweaveId = uri.replace('ar://', '');
-        const arUrl = `https://arweave.net/${arweaveId}`;
-        content = await this.fetchDocumentContent(arUrl);
-      } else if (uri.startsWith('https://')) {
-        content = await this.fetchDocumentContent(uri);
-      } else {
-        throw new Error(`Unsupported URI scheme: ${uri}`);
+    let fetchUrl: string;
+    if (trimmedUri.startsWith('ipfs://')) {
+      const ipfsPath = trimmedUri.slice('ipfs://'.length).trim();
+      if (!ipfsPath) {
+        throw new Error('Document verification failed: empty IPFS path in metadata_uri');
       }
+      fetchUrl = `https://gateway.pinata.cloud/ipfs/${ipfsPath}`;
+    } else if (trimmedUri.startsWith('ar://')) {
+      const arweaveId = trimmedUri.slice('ar://'.length).trim();
+      if (!arweaveId) {
+        throw new Error('Document verification failed: empty Arweave ID in metadata_uri');
+      }
+      fetchUrl = `https://arweave.net/${arweaveId}`;
+    } else if (trimmedUri.startsWith('https://')) {
+      fetchUrl = trimmedUri;
+    } else {
+      throw new Error(`Document verification failed: unsupported URI scheme: ${trimmedUri}`);
+    }
 
-      const computedHash = await this.computeDocumentHash(content);
-      if (computedHash !== expectedHash) {
+    const content = await this.fetchDocumentContent(fetchUrl);
+    if (content.byteLength === 0) {
+      throw new Error('Document verification failed: fetched document is empty');
+    }
+
+    const computedHash = await this.computeDocumentHash(content);
+    if (!hashesEqual(computedHash, normalizedExpectedHash)) {
+      throw new Error(
+        `Document verification failed: hash mismatch (expected ${normalizedExpectedHash}, got ${computedHash})`,
+      );
+    }
+
+    const document = this.parseInvoiceDocument(content);
+    this.validateDocumentFields(document, expectedInvoice);
+
+    return { computedHash, document };
+  }
+
+  private parseInvoiceDocument(content: ArrayBuffer): InvoiceDocument {
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(content);
+    } catch {
+      throw new Error('Document verification failed: document is not valid UTF-8');
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('Document verification failed: document is not valid JSON');
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Document verification failed: document root must be a JSON object');
+    }
+
+    return parsed as InvoiceDocument;
+  }
+
+  private validateDocumentFields(
+    document: InvoiceDocument,
+    expectedInvoice?: ExpectedInvoiceFields,
+  ): void {
+    // Validate debtor field presence and match against on-chain invoice
+    if (typeof document.debtor !== 'string' || document.debtor.trim().length === 0) {
+      throw new Error('Document verification failed: missing or invalid debtor field');
+    }
+    const docDebtor = document.debtor.trim();
+    if (expectedInvoice?.debtor !== undefined) {
+      if (typeof expectedInvoice.debtor !== 'string' || expectedInvoice.debtor.trim().length === 0) {
+        throw new Error('Document verification failed: on-chain invoice debtor is missing');
+      }
+      const onChainDebtor = expectedInvoice.debtor.trim();
+      if (docDebtor !== onChainDebtor) {
         throw new Error(
-          `Document verification failed: hash mismatch (expected ${expectedHash}, got ${computedHash})`,
+          `Document verification failed: debtor mismatch (expected "${onChainDebtor}", got "${docDebtor}")`,
         );
       }
+    }
 
-      return true;
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('hash mismatch')) {
-        throw error;
+    // Validate amount field presence, positivity, and match against on-chain invoice
+    const docAmount = parsePositiveBigInt(document.amount, 'amount field');
+    if (expectedInvoice?.amount !== undefined) {
+      const onChainAmount = parsePositiveBigInt(expectedInvoice.amount, 'on-chain invoice amount');
+      if (docAmount !== onChainAmount) {
+        throw new Error(
+          `Document verification failed: amount mismatch (expected ${onChainAmount.toString()}, got ${docAmount.toString()})`,
+        );
       }
-      throw new Error(`Failed to verify document at ${uri}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -298,9 +434,11 @@ export class Verifier {
       return await response.arrayBuffer();
     } catch (error) {
       if (error instanceof TypeError && error.message.includes('fetch')) {
-        throw new Error(`Unreachable URI: ${url}`);
+        throw new Error(`Failed to fetch document (unreachable URI: ${url})`);
       }
-      throw error;
+      throw new Error(
+        `Failed to fetch document at ${url}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 

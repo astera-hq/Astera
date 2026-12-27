@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { describe, it, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import Module from "node:module";
@@ -61,6 +62,23 @@ moduleInternals._load = originalLoad;
 const ORACLE = Keypair.random();
 const REGISTRY = "CREGISTRYCONTRACT";
 
+function sha256Hex(content: Uint8Array): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function encodeFixture(doc: unknown): { bytes: Uint8Array; hash: string } {
+  const bytes = new TextEncoder().encode(
+    typeof doc === "string" ? doc : JSON.stringify(doc),
+  );
+  return { bytes, hash: sha256Hex(bytes) };
+}
+
+const DEFAULT_FIXTURE = encodeFixture({
+  invoiceNumber: "INV-2024-001",
+  debtor: "ACME Corp",
+  amount: 1000,
+});
+
 function makeConfig(overrides: Partial<OracleConfig> = {}): OracleConfig {
   return {
     rpcUrl: "https://rpc.example.invalid",
@@ -78,8 +96,10 @@ function makeClient(invoice: Record<string, unknown> = {}): FakeClient {
   return {
     invoice: {
       get: mock.fn(async () => ({
-        metadata_uri: "",
-        verification_hash: "hash-1",
+        debtor: "ACME Corp",
+        amount: 1000n,
+        metadata_uri: "https://example.com/invoice.json",
+        verification_hash: DEFAULT_FIXTURE.hash,
         ...invoice,
       })),
       verify: mock.fn(async () => "legacy-tx"),
@@ -92,6 +112,16 @@ function makeClient(invoice: Record<string, unknown> = {}): FakeClient {
   };
 }
 
+function mockFetchResponse(bytes: Uint8Array, status = 200, statusText = "OK") {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    arrayBuffer: async () =>
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  } as Response;
+}
+
 describe("Verifier", () => {
   let stubs: Array<ReturnType<typeof mock.method>>;
 
@@ -102,6 +132,9 @@ describe("Verifier", () => {
       mock.method(console, "log", () => {}),
       mock.method(console, "warn", () => {}),
       mock.method(console, "error", () => {}),
+      mock.method(global, "fetch", async () =>
+        mockFetchResponse(DEFAULT_FIXTURE.bytes),
+      ),
     ];
     currentClient = makeClient();
   });
@@ -118,7 +151,7 @@ describe("Verifier", () => {
       assert.equal(lastClientConfig?.oracleRegistryContractId, undefined);
     });
 
-    it("fetches the invoice and submits an approving verify_invoice", async () => {
+    it("fetches the invoice and submits an approving verify_invoice when document matches", async () => {
       const verifier = new Verifier(makeConfig());
       await verifier.verifyInvoice(42n);
 
@@ -129,7 +162,7 @@ describe("Verifier", () => {
       assert.equal(params.id, 42n);
       assert.equal(params.approved, true);
       assert.equal(params.oracle, ORACLE.publicKey());
-      assert.equal(params.oracleHash, "hash-1");
+      assert.equal(params.oracleHash, DEFAULT_FIXTURE.hash);
       assert.equal(typeof params.reason, "string");
       // Never touches the registry in legacy mode.
       assert.equal(currentClient.oracleRegistry.vote.mock.callCount(), 0);
@@ -161,8 +194,8 @@ describe("Verifier", () => {
       );
     });
 
-    it("verifies when the invoice has a metadata document", async () => {
-      currentClient = makeClient({ metadata_uri: "ipfs://doc" });
+    it("verifies when the invoice has an IPFS metadata document", async () => {
+      currentClient = makeClient({ metadata_uri: "ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi" });
       const verifier = new Verifier(makeConfig());
       await verifier.verifyInvoice(5n);
       assert.equal(
@@ -171,14 +204,14 @@ describe("Verifier", () => {
       );
     });
 
-    it("defaults a missing verification hash to an empty string", async () => {
+    it("fails closed and rejects when verification_hash is missing", async () => {
       currentClient = makeClient({ verification_hash: undefined });
       const verifier = new Verifier(makeConfig());
       await verifier.verifyInvoice(6n);
-      assert.equal(
-        currentClient.invoice.verify.mock.calls[0].arguments[0].oracleHash,
-        "",
-      );
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.equal(verdict.oracleHash, "");
+      assert.match(verdict.reason, /verification_hash/i);
     });
 
     it("retries a transient invoice.get failure before verifying", async () => {
@@ -186,12 +219,18 @@ describe("Verifier", () => {
       currentClient.invoice.get = mock.fn(async () => {
         calls += 1;
         if (calls === 1) throw new Error("socket hang up");
-        return { metadata_uri: "", verification_hash: "hash-1" };
+        return {
+          debtor: "ACME Corp",
+          amount: 1000n,
+          metadata_uri: "https://example.com/invoice.json",
+          verification_hash: DEFAULT_FIXTURE.hash,
+        };
       });
       const verifier = new Verifier(makeConfig());
       await verifier.verifyInvoice(7n);
       assert.equal(calls, 2);
       assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, true);
     });
 
     it("submits nothing when the invoice cannot be fetched", async () => {
@@ -227,14 +266,14 @@ describe("Verifier", () => {
         currentClient.oracleRegistry.openRound.mock.calls[0].arguments[0];
       assert.equal(open.invoiceId, 10n);
       assert.equal(open.caller, ORACLE.publicKey());
-      assert.equal(open.oracleHash, "hash-1");
+      assert.equal(open.oracleHash, DEFAULT_FIXTURE.hash);
 
       assert.equal(currentClient.oracleRegistry.vote.mock.callCount(), 1);
       const vote = currentClient.oracleRegistry.vote.mock.calls[0].arguments[0];
       assert.equal(vote.invoiceId, 10n);
       assert.equal(vote.oracle, ORACLE.publicKey());
       assert.equal(vote.approved, true);
-      assert.equal(vote.evidenceHash, "hash-1");
+      assert.equal(vote.evidenceHash, DEFAULT_FIXTURE.hash);
       assert.equal(typeof vote.signer, "function");
 
       // Never calls the legacy direct-verify path.
@@ -375,34 +414,21 @@ describe("Verifier", () => {
   });
 
   describe("document verification fixtures", () => {
-    const VALID_DOCUMENT_CONTENT = new TextEncoder().encode(
-      JSON.stringify({
+    it("approves verification with a matching document (hash, debtor, amount)", async () => {
+      const fixture = encodeFixture({
         invoiceNumber: "INV-2024-001",
-        amount: 1000,
+        amount: "1000",
         debtor: "ACME Corp",
-      }),
-    );
-
-    async function hashContent(content: Uint8Array): Promise<string> {
-      const hashBuffer = await crypto.subtle.digest("SHA-256", content);
-      const hashArray = Array.from(new Uint8Array(hashBuffer));
-      return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-    }
-
-    it("approves verification with a valid document and matching hash", async () => {
-      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
+      });
       currentClient = makeClient({
+        debtor: "ACME Corp",
+        amount: 1000n,
         metadata_uri: "https://example.com/invoice.json",
-        verification_hash: validHash,
+        verification_hash: `0x${fixture.hash.toUpperCase()}`,
       });
 
       stubs.push(
-        mock.method(global, "fetch", async () => ({
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
-        } as Response)),
+        mock.method(global, "fetch", async () => mockFetchResponse(fixture.bytes)),
       );
 
       const verifier = new Verifier(makeConfig());
@@ -411,6 +437,7 @@ describe("Verifier", () => {
       assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
       const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
       assert.equal(verdict.approved, true);
+      assert.equal(verdict.oracleHash, fixture.hash);
       assert.match(verdict.reason, /verified/i);
     });
 
@@ -421,15 +448,6 @@ describe("Verifier", () => {
         verification_hash: wrongHash,
       });
 
-      stubs.push(
-        mock.method(global, "fetch", async () => ({
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
-        } as Response)),
-      );
-
       const verifier = new Verifier(makeConfig());
       await verifier.verifyInvoice(101n);
 
@@ -439,10 +457,120 @@ describe("Verifier", () => {
       assert.match(verdict.reason, /hash mismatch/i);
     });
 
+    it("rejects verification when debtor field mismatches on-chain invoice", async () => {
+      const mismatched = encodeFixture({
+        invoiceNumber: "INV-2024-002",
+        debtor: "Evil Corp",
+        amount: 1000,
+      });
+      currentClient = makeClient({
+        debtor: "ACME Corp",
+        amount: 1000n,
+        metadata_uri: "https://example.com/invoice.json",
+        verification_hash: mismatched.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(mismatched.bytes)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(102n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /debtor mismatch/i);
+    });
+
+    it("rejects verification when amount field mismatches on-chain invoice", async () => {
+      const mismatched = encodeFixture({
+        invoiceNumber: "INV-2024-003",
+        debtor: "ACME Corp",
+        amount: 9999,
+      });
+      currentClient = makeClient({
+        debtor: "ACME Corp",
+        amount: 1000n,
+        metadata_uri: "https://example.com/invoice.json",
+        verification_hash: mismatched.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(mismatched.bytes)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(103n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /amount mismatch/i);
+    });
+
+    it("rejects verification when debtor or amount fields are missing or invalid", async () => {
+      const missingDebtor = encodeFixture({ amount: 1000 });
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/no-debtor.json",
+        verification_hash: missingDebtor.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(missingDebtor.bytes)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(104n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, false);
+      assert.match(currentClient.invoice.verify.mock.calls[0].arguments[0].reason, /debtor/i);
+
+      const invalidAmount = encodeFixture({ debtor: "ACME Corp", amount: -50 });
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/bad-amount.json",
+        verification_hash: invalidAmount.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(invalidAmount.bytes)),
+      );
+
+      await new Verifier(makeConfig()).verifyInvoice(105n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, false);
+      assert.match(currentClient.invoice.verify.mock.calls[0].arguments[0].reason, /amount/i);
+    });
+
+    it("fails closed when fetched document is not valid JSON even if hash matches", async () => {
+      const corrupt = encodeFixture("not-valid-json{{{");
+      currentClient = makeClient({
+        metadata_uri: "https://example.com/corrupt.json",
+        verification_hash: corrupt.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(corrupt.bytes)),
+      );
+
+      const verifier = new Verifier(makeConfig());
+      await verifier.verifyInvoice(106n);
+
+      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
+      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
+      assert.equal(verdict.approved, false);
+      assert.match(verdict.reason, /valid JSON/i);
+    });
+
+    it("fails closed when metadata_uri is empty or uses an unsupported scheme", async () => {
+      currentClient = makeClient({ metadata_uri: "" });
+      await new Verifier(makeConfig()).verifyInvoice(107n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, false);
+      assert.match(currentClient.invoice.verify.mock.calls[0].arguments[0].reason, /metadata_uri/i);
+
+      currentClient = makeClient({ metadata_uri: "http://insecure.example/doc.json" });
+      await new Verifier(makeConfig()).verifyInvoice(108n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, false);
+      assert.match(currentClient.invoice.verify.mock.calls[0].arguments[0].reason, /unsupported URI/i);
+    });
+
     it("rejects verification when document URI is unreachable", async () => {
       currentClient = makeClient({
         metadata_uri: "https://unreachable.invalid/invoice.json",
-        verification_hash: "somehash",
+        verification_hash: DEFAULT_FIXTURE.hash,
       });
 
       stubs.push(
@@ -452,7 +580,7 @@ describe("Verifier", () => {
       );
 
       const verifier = new Verifier(makeConfig());
-      await verifier.verifyInvoice(102n);
+      await verifier.verifyInvoice(109n);
 
       assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
       const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
@@ -463,20 +591,17 @@ describe("Verifier", () => {
     it("rejects verification when document returns HTTP error", async () => {
       currentClient = makeClient({
         metadata_uri: "https://example.com/missing.json",
-        verification_hash: "somehash",
+        verification_hash: DEFAULT_FIXTURE.hash,
       });
 
       stubs.push(
-        mock.method(global, "fetch", async () => ({
-          ok: false,
-          status: 404,
-          statusText: "Not Found",
-          arrayBuffer: async () => new ArrayBuffer(0),
-        } as Response)),
+        mock.method(global, "fetch", async () =>
+          mockFetchResponse(new Uint8Array(), 404, "Not Found"),
+        ),
       );
 
       const verifier = new Verifier(makeConfig());
-      await verifier.verifyInvoice(103n);
+      await verifier.verifyInvoice(110n);
 
       assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
       const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
@@ -484,58 +609,54 @@ describe("Verifier", () => {
       assert.match(verdict.reason, /404|not found/i);
     });
 
-    it("handles IPFS URIs correctly", async () => {
-      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
+    it("handles IPFS and Arweave URIs correctly", async () => {
       currentClient = makeClient({
         metadata_uri: "ipfs://bafkreieabc123def456",
-        verification_hash: validHash,
+        verification_hash: DEFAULT_FIXTURE.hash,
       });
-
       stubs.push(
         mock.method(global, "fetch", async (url: string) => {
-          assert.match(url as string, /gateway.pinata.cloud.*ipfs/);
-          return {
-            ok: true,
-            status: 200,
-            statusText: "OK",
-            arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
-          } as Response;
+          assert.match(url as string, /gateway\.pinata\.cloud\/ipfs\/bafkreieabc123def456/);
+          return mockFetchResponse(DEFAULT_FIXTURE.bytes);
         }),
       );
+      await new Verifier(makeConfig()).verifyInvoice(111n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, true);
 
-      const verifier = new Verifier(makeConfig());
-      await verifier.verifyInvoice(104n);
-
-      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
-      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
-      assert.equal(verdict.approved, true);
-    });
-
-    it("handles Arweave URIs correctly", async () => {
-      const validHash = await hashContent(VALID_DOCUMENT_CONTENT);
       currentClient = makeClient({
         metadata_uri: "ar://abc123def456",
-        verification_hash: validHash,
+        verification_hash: DEFAULT_FIXTURE.hash,
       });
-
       stubs.push(
         mock.method(global, "fetch", async (url: string) => {
-          assert.match(url as string, /arweave.net/);
-          return {
-            ok: true,
-            status: 200,
-            statusText: "OK",
-            arrayBuffer: async () => VALID_DOCUMENT_CONTENT.buffer,
-          } as Response;
+          assert.match(url as string, /arweave\.net\/abc123def456/);
+          return mockFetchResponse(DEFAULT_FIXTURE.bytes);
         }),
       );
+      await new Verifier(makeConfig()).verifyInvoice(112n);
+      assert.equal(currentClient.invoice.verify.mock.calls[0].arguments[0].approved, true);
+    });
 
-      const verifier = new Verifier(makeConfig());
-      await verifier.verifyInvoice(105n);
+    it("submits a rejecting vote in consensus mode when document validation fails", async () => {
+      const wrongDebtor = encodeFixture({ debtor: "Wrong Co", amount: 1000 });
+      currentClient = makeClient({
+        debtor: "ACME Corp",
+        amount: 1000n,
+        metadata_uri: "https://example.com/mismatch.json",
+        verification_hash: wrongDebtor.hash,
+      });
+      stubs.push(
+        mock.method(global, "fetch", async () => mockFetchResponse(wrongDebtor.bytes)),
+      );
 
-      assert.equal(currentClient.invoice.verify.mock.callCount(), 1);
-      const verdict = currentClient.invoice.verify.mock.calls[0].arguments[0];
-      assert.equal(verdict.approved, true);
+      const verifier = new Verifier(makeConfig({ oracleRegistryContractId: REGISTRY }));
+      await verifier.verifyInvoice(113n);
+
+      assert.equal(currentClient.oracleRegistry.vote.mock.callCount(), 1);
+      assert.equal(
+        currentClient.oracleRegistry.vote.mock.calls[0].arguments[0].approved,
+        false,
+      );
     });
   });
 });
